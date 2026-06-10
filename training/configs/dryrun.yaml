@@ -1,0 +1,22 @@
+# Dry-run config — 1 GPU smoke test. Goal: prove the script trains a few steps cleanly
+# BEFORE rent the 8xA100 node. Tiny everything.
+model: HuggingFaceTB/SmolLM3-3B-Base
+output_dir: ./out/dryrun
+
+max_steps: 50
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+max_seq_len: 512
+
+# Continuation hyperparameters: small LR + short re-warmup (NOT a from-scratch LR).
+learning_rate: 5.0e-6
+warmup_steps: 10
+weight_decay: 0.1
+max_grad_norm: 1.0
+
+logging_steps: 1
+save_steps: 25
+
+# For the real 8xGPU run, copy this to fsdp2.yaml and scale up:
+#   max_steps: 1000, per_device_train_batch_size: 8-16, max_seq_len: 2048-4096,
+#   learning_rate: ~1e-5 to 3e-5, warmup_steps: ~50-100, save_steps: 200
