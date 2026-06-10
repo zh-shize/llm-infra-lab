@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 5s   # high-frequency: you want to SEE the spike when it breaks
+
+scrape_configs:
+  # GPU / system metrics (training + inference)
+  - job_name: dcgm
+    static_configs:
+      - targets: ["dcgm-exporter:9400"]
+
+  # TODO: vLLM serving metrics job — enable in Phase 3.

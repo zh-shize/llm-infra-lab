@@ -1,0 +1,31 @@
+# System observability stack: dcgm-exporter (GPU metrics) -> Prometheus -> Grafana.
+# Bring up on a burst node with:  docker compose up -d
+# Requires the NVIDIA Container Toolkit (so dcgm-exporter can see the GPUs).
+#
+# Then: open Grafana at :3000 (admin/admin), add Prometheus (http://prometheus:9090) as a
+# datasource, and import dashboard ID 12239 (NVIDIA DCGM).
+#
+# PERSIST BEFORE TEAR-DOWN: export the Grafana dashboards (and/or screenshot) — the node is
+# ephemeral and Grafana/Prometheus state dies with it.
+
+services:
+  dcgm-exporter:
+    image: nvidia/dcgm-exporter:latest
+    cap_add: [SYS_ADMIN]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - capabilities: [gpu]
+    ports: ["9400:9400"]
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:latest
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
