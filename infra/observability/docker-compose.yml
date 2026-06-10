@@ -3,9 +3,7 @@
 # Requires the NVIDIA Container Toolkit (so dcgm-exporter can see the GPUs).
 #
 # Then: open Grafana at :3000 (admin/admin), add Prometheus (http://prometheus:9090) as a
-# datasource, and import dashboard ID 12239 (NVIDIA DCGM). For the inference phase, vLLM's
-# /metrics is already scraped (see prometheus.yml) so its throughput/latency/KV-cache panels
-# light up automatically.
+# datasource, and import dashboard ID 12239 (NVIDIA DCGM).
 #
 # PERSIST BEFORE TEAR-DOWN: export the Grafana dashboards (and/or screenshot) — the node is
 # ephemeral and Grafana/Prometheus state dies with it.
