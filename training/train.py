@@ -1,0 +1,194 @@
+"""
+Phase 0 scaffold — continued pretraining of SmolLM3-3B-Base on FineWeb-Edu.
+
+This is PLUMBING ONLY. The fault *implementations* (marked TODO) and ALL diagnosis/fixes are
+pending running experiments on rented GPUs. This file exists so I don't burn paid GPU time wiring up boilerplate.
+
+Attribution discipline: every fault is a flag, default OFF. Run with `--fault none` to get a clean
+baseline, then flip a single fault on. Any delta vs the baseline is unambiguously the injection.
+
+Single-GPU dry run:
+    python training/train.py --config training/configs/dryrun.yaml --fault none
+
+8xA100 (on the node):
+    accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none
+"""
+
+import argparse
+import time
+from dataclasses import dataclass
+
+import torch
+import wandb
+import yaml
+from datasets import load_dataset, IterableDataset, Features, Sequence, Value
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    Trainer,
+    TrainerCallback,
+    TrainingArguments,
+)
+
+FAULTS = ["none", "nan_loss", "corrupt_batch", "straggler", "corrupt_ckpt", "kill_rank"]
+
+
+@dataclass
+class FaultCfg:
+    """A single fault, gated. `kind == 'none'` is the clean baseline."""
+    kind: str = "none"
+    at_step: int = 50          # when to start injecting
+    straggler_sleep_s: float = 2.0
+    rank_to_kill: int = 1
+
+
+# --------------------------------------------------------------------------------------
+# Injection point 1: TrainerCallback — fires at STEP BOUNDARIES. It does NOT give the
+# batch or loss tensor, so use it for between-step faults (stragglers, checkpoint corruption,
+# killing a rank) and for logging the fault marker.
+# --------------------------------------------------------------------------------------
+class FaultInjectionCallback(TrainerCallback):
+    def __init__(self, fault: FaultCfg):
+        self.fault = fault
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        active = int(state.global_step >= self.fault.at_step and self.fault.kind != "none")
+        # Fault marker -> wandb. Shaded bands in the A/B overlay come from this.
+        if state.is_world_process_zero:
+            wandb.log({"fault/active": active, "fault/type": self.fault.kind}, step=state.global_step)
+
+        if not active:
+            return
+
+        if self.fault.kind == "straggler" and torch.distributed.get_rank() == self.fault.rank_to_kill:
+            # TODO: sleep this rank to create a straggler; then diagnose the collective stall.
+            time.sleep(self.fault.straggler_sleep_s)
+        elif self.fault.kind == "kill_rank" and torch.distributed.get_rank() == self.fault.rank_to_kill:
+            # TODO: raise/os._exit here to simulate a dead rank; watch the NCCL watchdog timeout,
+            #            then build the fault-tolerant resume from the sharded (DCP) checkpoint.
+            raise RuntimeError("injected rank death")  # placeholder
+
+    def on_save(self, args, state, control, **kwargs):
+        if self.fault.kind == "corrupt_ckpt" and state.global_step >= self.fault.at_step:
+            # TODO: truncate/corrupt a shard file here, then diagnose the load failure on resume.
+            pass
+
+
+# --------------------------------------------------------------------------------------
+# Injection point 2: Trainer subclass — overrides INSIDE the step. Use for faults that need the
+# batch or loss (NaN poisoning, input corruption). One method overridden = tiny confound surface.
+# --------------------------------------------------------------------------------------
+class InjectingTrainer(Trainer):
+    def __init__(self, *a, fault: FaultCfg = FaultCfg(), **kw):
+        super().__init__(*a, **kw)
+        self.fault = fault
+
+    def compute_loss(self, model, inputs, return_outputs=False, **kw):
+        if self.fault.kind == "corrupt_batch" and self.state.global_step >= self.fault.at_step:
+            # TODO: corrupt `inputs` (e.g. inject inf into input_ids/labels) and diagnose the
+            #            downstream NaN. Or do this at the data layer for an even cleaner separation.
+            pass
+        out = super().compute_loss(model, inputs, return_outputs=True, **kw)
+        loss, outputs = out if isinstance(out, tuple) else (out, None)
+        if self.fault.kind == "nan_loss" and self.state.global_step >= self.fault.at_step:
+            # TODO: poison the loss, then practice the NaN-loss debugging checklist
+            #            (loss scaling, layernorm/softmax stability, bad batch).
+            loss = loss * float("nan")
+        return (loss, outputs) if return_outputs else loss
+
+    # Model hooks (forward/backward) for activation-NaN or gradient tampering would attach in
+    # `__init__` via model.register_full_backward_hook(...) — Trainer's loop stays untouched.
+
+def build_dataset(tokenizer, cfg):
+    # Stream loading dataset
+    ds = load_dataset(
+        "HuggingFaceFW/fineweb-edu",
+        name="sample-10BT",
+        split="train",
+        streaming=True
+    )
+
+    max_seq_len = cfg["max_seq_len"]
+    # Used to store the remain token between batches
+    buffer = []
+
+    def tokenize_and_pack():
+        nonlocal buffer
+        for example in ds:
+            tokens = tokenizer.encode(example["text"])
+            buffer.extend(tokens)
+            # Keep slicing from the buffer
+            while len(buffer) >= max_seq_len:
+                block = buffer[:max_seq_len]
+                buffer = buffer[max_seq_len:]
+                yield {
+                    "input_ids": block,
+                    "labels": block[:]  # The lable is the input block itself
+                }
+        # If the remaining tokens in the buffer is not enough to build a block, throw them away.
+
+    # Use from_generator to create IterableDataset, and keep the original features.
+    packed_ds = IterableDataset.from_generator(
+        tokenize_and_pack,
+        # Optional: set features to clarify data type to avoid Trainer failures
+        features=Features({
+            "input_ids": Sequence(Value("int64"), length=max_seq_len),
+            "labels": Sequence(Value("int64"), length=max_seq_len)
+        })
+    )
+    return packed_ds
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--config", required=True)
+    p.add_argument("--fault", default="none", choices=FAULTS)
+    p.add_argument("--at-step", type=int, default=50)
+    args = p.parse_args()
+    cfg = yaml.safe_load(open(args.config))
+    fault = FaultCfg(kind=args.fault, at_step=args.at_step)
+
+    run_name = f"{cfg['model'].split('/')[-1]}-clp-fault_{args.fault}"
+    wandb.init(project="llm-infra-lab", name=run_name, config={**cfg, "fault": args.fault})
+
+    tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
+    model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
+    train_ds = build_dataset(tokenizer, cfg)
+
+    targs = TrainingArguments(
+        output_dir=cfg["output_dir"],
+        max_steps=cfg["max_steps"],
+        per_device_train_batch_size=cfg["per_device_train_batch_size"],
+        gradient_accumulation_steps=cfg["gradient_accumulation_steps"],
+        learning_rate=cfg["learning_rate"],          # small — this is a CONTINUATION
+        warmup_steps=cfg["warmup_steps"],            # the LR RE-WARMUP that avoids the resume spike
+        weight_decay=cfg["weight_decay"],
+        max_grad_norm=cfg["max_grad_norm"],
+        bf16=True,
+        logging_steps=cfg["logging_steps"],
+        remove_unused_columns=False,
+        save_steps=cfg["save_steps"],
+        report_to="wandb",
+        # ---- FSDP2 via Accelerate. Configure sharding EXPLICITLY. ----
+        fsdp="full_shard auto_wrap",
+        fsdp_config={
+            "fsdp_version": 2,                       # <-- FSDP2, not deprecated FSDP1
+            "reshard_after_forward": True,           # FSDP2's replacement for sharding_strategy
+            # TODO: confirm the exact decoder layer class via `print(model)`
+            "transformer_layer_cls_to_wrap": ["SmolLM3DecoderLayer"],
+            "activation_checkpointing": False,       # flip on when fight activation-memory OOM
+            # "cpu_offload": True,                    # a memory-vs-throughput tradeoff to study
+        },
+    )
+
+    trainer = InjectingTrainer(
+        model=model,
+        args=targs,
+        train_dataset=train_ds,
+        callbacks=[FaultInjectionCallback(fault)],
+        fault=fault,
+    )
+    trainer.train()
+
+
+if __name__ == "__main__":
+    main()
