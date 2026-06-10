@@ -8,13 +8,15 @@ Attribution discipline: every fault is a flag, default OFF. Run with `--fault no
 baseline, then flip a single fault on. Any delta vs the baseline is unambiguously the injection.
 
 Single-GPU dry run:
-    python training/train.py --config training/configs/dryrun.yaml --fault none
+    accelerate launch --num_processes 1 training/train.py --config training/configs/dryrun.yaml --fault none
 
 8xA100 (on the node):
     accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none
 """
 
 import argparse
+import hashlib
+import os
 import time
 from dataclasses import dataclass
 
@@ -60,10 +62,12 @@ class FaultInjectionCallback(TrainerCallback):
         if not active:
             return
 
-        if self.fault.kind == "straggler" and torch.distributed.get_rank() == self.fault.rank_to_kill:
+        if self.fault.kind == "straggler" and torch.distributed.is_initialized() \
+                and torch.distributed.get_rank() == self.fault.rank_to_kill:
             # TODO: sleep this rank to create a straggler; then diagnose the collective stall.
             time.sleep(self.fault.straggler_sleep_s)
-        elif self.fault.kind == "kill_rank" and torch.distributed.get_rank() == self.fault.rank_to_kill:
+        elif self.fault.kind == "kill_rank" and torch.distributed.is_initialized() \
+                and torch.distributed.get_rank() == self.fault.rank_to_kill:
             # TODO: raise/os._exit here to simulate a dead rank; watch the NCCL watchdog timeout,
             #            then build the fault-tolerant resume from the sharded (DCP) checkpoint.
             raise RuntimeError("injected rank death")  # placeholder
@@ -84,6 +88,12 @@ class InjectingTrainer(Trainer):
         self.fault = fault
 
     def compute_loss(self, model, inputs, return_outputs=False, **kw):
+        # Verify each rank actually sees distinct data
+        if self.state.global_step < 2:                    # probe only, not every step
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            h = hashlib.md5(inputs["input_ids"].cpu().numpy().tobytes()).hexdigest()[:8]
+            print(f"rank {rank} step {self.state.global_step} data {h}")
+
         if self.fault.kind == "corrupt_batch" and self.state.global_step >= self.fault.at_step:
             # TODO: corrupt `inputs` (e.g. inject inf into input_ids/labels) and diagnose the
             #            downstream NaN. Or do this at the data layer for an even cleaner separation.
@@ -109,11 +119,11 @@ def build_dataset(tokenizer, cfg):
     )
 
     max_seq_len = cfg["max_seq_len"]
-    # Used to store the remain token between batches
-    buffer = []
 
     def tokenize_and_pack():
-        nonlocal buffer
+        # Used to store the remain token between batches
+        buffer = []
+
         for example in ds:
             tokens = tokenizer.encode(example["text"])
             buffer.extend(tokens)
@@ -148,7 +158,9 @@ def main():
     fault = FaultCfg(kind=args.fault, at_step=args.at_step)
 
     run_name = f"{cfg['model'].split('/')[-1]}-clp-fault_{args.fault}"
-    wandb.init(project="llm-infra-lab", name=run_name, config={**cfg, "fault": args.fault})
+    # Only run wandb on rank 0
+    if int(os.environ.get("RANK", "0")) == 0:
+        wandb.init(project="llm-infra-lab", name=run_name, config={**cfg, "fault": args.fault})
 
     tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
