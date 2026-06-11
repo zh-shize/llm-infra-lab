@@ -26,12 +26,52 @@
 
 ---
 
+## Environment Notes
+1. Environment-versioning Conflict issue during Setup
+  ```
+  A module that was compiled using NumPy 1.x cannot be run in
+  NumPy 2.3.5 as it may crash. To support both 1.x and 2.x
+  versions of NumPy, modules must be compiled with NumPy 2.0.
+  Some module may need to rebuild instead e.g. with 'pybind11>=2.12'.
+  ```
+  * numpy 2.3.5 from --user installs clashed with system scipy/sklearn built for numpy<2; pinned numpy<2; root cause was --user-over-Lambda-Stack layering, resolved by moving to a venv.
+  * Fix:
+    ```
+    # isolate the project in a venv to have one coherent set of versions fully control
+    python -m venv ~/llm-infra-lab/.venv
+    source ~/llm-infra-lab/.venv/bin/activate
+    pip install "numpy<2" "transformers>=4.53" accelerate datasets torch wandb pyyaml aiohttp
+    ```
+
+2. Permission issue for docker setup
+  ```
+  (.venv) ubuntu@129-146-61-190:~/llm-infra-lab$ cd infra/observability && docker compose up -d && cd ../..
+  unable to get image 'grafana/grafana:latest': permission denied while trying to connect to the docker API at unix:///var/run/docker.sock
+  ```
+  * The user can't talk to the Docker daemon socket.
+  * Fix: add `sudo` before docker command:
+    ```
+    cd infra/observability && sudo docker compose up -d
+    sudo docker compose ps          # all three should show "Up"; note if any is "Exited"/"Restarting"
+    sudo docker compose logs dcgm-exporter --tail 20   # check this one specifically
+    cd ../..
+    ```
+
+3. ValueError: Using fsdp only works in distributed training.
+  * the Trainer doesn't think it's in distributed mode, so it refuses to set up FSDP. The cause is a launcher/config mismatch: accelerate launch with no config defaults to a plain single-process launch, which doesn't establish the distributed environment FSDP needs (even for one process, FSDP requires a process group). The script ran, but not in the mode that turns FSDP on.
+  * The reliable fix is to tell accelerate explicitly to use a multi-process launcher and that FSDP is the distributed backend. The cleanest one-liner:
+    ```
+    accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none
+    ```
+
 ## Session log
 
-### Session 1 — YYYY-MM-DD — Phase 0 setup
-- What I set up:
-- What worked / didn't:
-- Open questions:
+### Session 1 — 2026-06-10 — Phase 0 setup
+- What I set up: Launch one A100 (40GB SMX4) node to dry run training.
+- What worked:
+  1. The dry run 50 steps training on `HuggingFaceTB/SmolLM3-3B-Base` successed.
+  2. The raw FSDP2 training loop (verify_fsdb2.py) also successed.
+- Environment Setup Issue: check `Environment Notes` section
 
 ### Session 2 — YYYY-MM-DD — <phase>
 - ...
