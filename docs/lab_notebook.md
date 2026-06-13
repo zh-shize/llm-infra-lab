@@ -67,14 +67,20 @@
 ## Session log
 
 ### Session 1 — 2026-06-10 — Phase 0 setup
-- What I set up: Launch one A100 (40GB SMX4) node to dry run training.
+- What I set up: Launch one A100 (40GB SXM4) node to dry run training.
 - What worked:
   1. The dry run 50 steps training on `HuggingFaceTB/SmolLM3-3B-Base` successed.
   2. The raw FSDP2 training loop (verify_fsdb2.py) also successed.
 - Environment Setup Issue: check `Environment Notes` section
 
-### Session 2 — YYYY-MM-DD — <phase>
-- ...
+### Session 2 — 2026-06-11 — Phase 1 Training OOM
+- What I set up: Launch FSDP2 run on 8 A100 (40GB SXM4) node
+- What worked:
+  1. Run FSDP2 on 8 A100 (40GB SXM4) GPUs success.
+  2. Tried two success runs: 1) batch 2 / accum 8 / activation checkpointing: off; 2) batch 4 / accum 4 / activation checkpointing: on
+- What did not worked:
+  1. First real 8-GPU launch crashed at FSDP initialization, due to model weight tying issue, check details in [incident_0001.md]
+  2. First try batch 4 / accum 4 / activation checkpointing: off, the run OOM'd almost immediately — crashing during the first forward/backward, check details in [incident_0002.md]
 
 ---
 

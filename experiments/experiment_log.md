@@ -6,7 +6,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 ## Cost ledger
 | Burst | Phase | Provider / instance | Spot? | Wall-clock | $ |
 |-------|-------|---------------------|-------|-----------|---|
-| 1 | 1 | | | | |
+| 1 | 1 | Lambda Labs/8xA100(40GB SXM4) | No | 5.12 hour | $81.57 |
 | 2 | 2 | | | | |
 | 3 | 3 | | | | |
 | | | | | **Total** | |
@@ -28,7 +28,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 ### RUN-001
 - **Date:** 2026-06-10
 - **Goal:** baseline FSDP2 dryrun in single GPU
-- **Instance:** 1xA100(40GB SMX4)
+- **Instance:** 1xA100(40GB SXM4)
 - **Config:**
   - model: HuggingFaceTB/SmolLM3-3B-Base
   - world size: 1
@@ -49,7 +49,53 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   2. The raw FSDP2 training loop (verify_fsdb2.py) also successed.
   3. Multiple environment setup issues, check new added `Environment Notes` section in `lab_notebook.md`
 - **Incidents spawned:** No incident during dryrun.
-- Cost: 1 hour of 1xA100(40GB SMX4), $1.97
+- Cost: 1 hour of 1xA100(40GB SXM4), $1.97
+
+### RUN-002
+- **Date:** 2026-06-11
+- **Goal:** Run FSDP2 training loop in 8 GPUs, trigger memory OOM and fix it.
+- **Instance:** 8xA100(40GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - TP: OFF
+  - global batch: 128 (per_device_train_batch_size: 2 / gradient_accumulation_steps: 8)
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): OFF
+  - CPU offload (on/off): OFF
+- **Command:**: `accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+- **Stack versions:** PyTorch: 2.12.0+cu130 | CUDA: 13.0 | NCCL: (2, 29, 9) | transformers 5.11.0 | accelerate 1.13.0
+- **Metrics:** tokens/sec ~42.2k · MFU 33.1% · peak mem/GPU: ~38GB · step time (instantaneous): 6.21s · step time (effective): 6.88s
+- **Observations:**
+  1. The first try batch 4 accum 4 failed with OOM.
+  2. Update to batch 2 accum 8, training run stables and successed 1000 steps.
+- **Incidents spawned:**
+  1. Check [incident_0001.md]: FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer.
+
+### RUN-003
+- **Date:** 2026-06-11
+- **Goal:** Run FSDP2 training loop in 8 GPUs, lower the GPU membory by activating activation checkpointing
+- **Instance:** 8xA100(40GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - TP: OFF
+  - global batch: 128 (per_device_train_batch_size: 4 / gradient_accumulation_steps: 4)
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): ON
+  - CPU offload (on/off): OFF
+- **Command:**: `accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+- **Stack versions:** PyTorch: 2.12.0+cu130 | CUDA: 13.0 | NCCL: (2, 29, 9) | transformers 5.11.0 | accelerate 1.13.0
+- **Metrics:** tokens/sec ~45.2k · MFU 35.4% · peak mem/GPU: ~29.8GB · step time (instantaneous): 5.80s · step time (effective): 6.33s
+- **Observations:**
+  1. Previous run with batch 2 accum 8, training run stables and successed 1000 steps. Peak memory around 38GB, tight in 40GB GPU.
+  2. This run with batch 4 accum 4, but activation checkpointing ON, training run stables and successed 1000 steps. Peak memory around 29.8GB, comfortable in 40GB GPU.
+- **Incidents spawned:**
+  1. Check [incident_0002.md]: Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff
 
 ---
 
