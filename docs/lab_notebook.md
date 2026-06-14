@@ -73,21 +73,21 @@
   2. The raw FSDP2 training loop (verify_fsdb2.py) also successed.
 - Environment Setup Issue: check `Environment Notes` section
 
-### Session 2 — 2026-06-11 — Phase 1 Training OOM
+### Session 2 — 2026-06-11 — Phase 1 Training on 8 A100 GPU and trigger OOM
 - What I set up: Launch FSDP2 run on 8 A100 (40GB SXM4) node
 - What worked:
   1. Run FSDP2 on 8 A100 (40GB SXM4) GPUs success.
   2. Tried two success runs: 1) batch 2 / accum 8 / activation checkpointing: off; 2) batch 4 / accum 4 / activation checkpointing: on
 - What did not worked:
-  1. First real 8-GPU launch crashed at FSDP initialization, due to model weight tying issue, check details in [incident_0001.md]
-  2. First try batch 4 / accum 4 / activation checkpointing: off, the run OOM'd almost immediately — crashing during the first forward/backward, check details in [incident_0002.md]
+  1. First real 8-GPU launch crashed at FSDP initialization, due to model weight tying issue, check details in [incident_0001](incidents/incident_0001.md)
+  2. First try batch 4 / accum 4 / activation checkpointing: off, the run OOM'd almost immediately — crashing during the first forward/backward, check details in [incident_0002](incidents/incident_0002.md)
 
 ---
 
 ## Incidents
 Index of postmortems in `docs/incidents/`:
-- [ ] `0001-…` —
-- [ ] `0002-…` —
+- [ ] `0001-FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer` — [incident_0001](incidents/incident_0001.md)
+- [ ] `0002-Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff` — [incident_0002](incidents/incident_0002.md)
 
 ## Plots
 Index of figures in `docs/plots/`:

@@ -73,6 +73,9 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   2. Update to batch 2 accum 8, training run stables and successed 1000 steps.
 - **Incidents spawned:**
   1. Check [incident_0001.md]: FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer.
+- Cost:
+  * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime: 115 mins (6878s).
+  * Total cost: $15.92/hour / 60 * 115 mins = $30.51
 
 ### RUN-003
 - **Date:** 2026-06-11
@@ -96,6 +99,10 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   2. This run with batch 4 accum 4, but activation checkpointing ON, training run stables and successed 1000 steps. Peak memory around 29.8GB, comfortable in 40GB GPU.
 - **Incidents spawned:**
   1. Check [incident_0002.md]: Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff
+- Cost:
+  * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime: 106 min (6341s)
+  * Total cost: %15.92 / 60 * 106 = $28.13
+  * Note: The RUN-002 and RUN-003 map to the Burst 1 Phase 1 row in the [Cost ledger](#cost-ledger). The total $81.57 = RUN-002 cost ($30.51) + RUN-003 cost ($28.13) + Time for Setup/Issue Fix/Data Sync at Termination ($22.93)
 
 ---
 
