@@ -2,7 +2,7 @@
 
 | Field | Value |
 |-------|-------|
-| **ID** | 0001 |
+| **ID** | 0002 |
 | **Date** | 2026-06-11 |
 | **Area** | training · FSDP2 / GPU memory / throughput |
 | **Severity** | run-blocking at batch 4 (degraded headroom at batch 2) |

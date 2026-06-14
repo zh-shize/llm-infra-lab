@@ -172,7 +172,7 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
 
-    # Un-tie the weight tying: give lm_head an indipendent weights to avoid FSDP shared parameter conflicts.
+    # Un-tie the weight tying: give lm_head an independent weights to avoid FSDP shared parameter conflicts.
     if model.config.tie_word_embeddings:
         model.lm_head.weight = torch.nn.Parameter(model.model.embed_tokens.weight.clone())
         model.config.tie_word_embeddings = False
