@@ -57,7 +57,7 @@ class FaultInjectionCallback(TrainerCallback):
         active = int(state.global_step >= self.fault.at_step and self.fault.kind != "none")
         # Fault marker -> wandb. Shaded bands in the A/B overlay come from this.
         if state.is_world_process_zero:
-            wandb.log({"fault/active": active, "fault/type": self.fault.kind}, step=state.global_step)
+            wandb.log({"fault/active": active})   # no explicit step — rides the Trainer's step axis
 
         if not active:
             return
@@ -76,6 +76,13 @@ class FaultInjectionCallback(TrainerCallback):
         if self.fault.kind == "corrupt_ckpt" and state.global_step >= self.fault.at_step:
             # TODO: truncate/corrupt a shard file here, then diagnose the load failure on resume.
             pass
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if torch.cuda.is_available():
+            peak_gb = torch.cuda.max_memory_allocated() / 1e9
+            if state.is_world_process_zero:
+                wandb.log({"mem/peak_gb": peak_gb}, step=state.global_step)
+            torch.cuda.reset_peak_memory_stats()   # so each step's peak is that step, not cumulative
 
 
 # --------------------------------------------------------------------------------------
@@ -164,6 +171,12 @@ def main():
 
     tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
+
+    # Un-tie the weight tying: give lm_head an independent weights to avoid FSDP shared parameter conflicts.
+    if model.config.tie_word_embeddings:
+        model.lm_head.weight = torch.nn.Parameter(model.model.embed_tokens.weight.clone())
+        model.config.tie_word_embeddings = False
+
     train_ds = build_dataset(tokenizer, cfg)
 
     targs = TrainingArguments(
@@ -185,10 +198,14 @@ def main():
         fsdp_config={
             "fsdp_version": 2,                       # <-- FSDP2, not deprecated FSDP1
             "reshard_after_forward": True,           # FSDP2's replacement for sharding_strategy
-            # TODO: confirm the exact decoder layer class via `print(model)`
             "transformer_layer_cls_to_wrap": ["SmolLM3DecoderLayer"],
-            "activation_checkpointing": False,       # flip on when fight activation-memory OOM
-            # "cpu_offload": True,                    # a memory-vs-throughput tradeoff to study
+            # NOTE: from the experiment launch, tune this flag based on below rules:
+            # 1. For Memory-bound (can't fit the batch), checkpointing ON, to unlock a bigger/feasible batch. (40GB SXM4 A100 case)
+            # 2. Not memory-bound (batch fits with room) → checkpointing OFF, biggest batch that fits. Checkpointing would just be
+            #    a recompute tax. (80GB SXM4 A100 case)
+            "activation_checkpointing": True,        # keep on — the experiment batch-4 win
+            # "cpu_offload": True,                   # a memory-vs-throughput tradeoff to study
+            # removed: use_orig_params (FSDP1 no-op), fsdp_auto_wrap_policy (redundant + wrong key form)
         },
     )
 
