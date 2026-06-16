@@ -179,7 +179,8 @@ class CommComputeProfilerCallback(TrainerCallback):
             wandb.run.summary["profile/comm_ms"]     = comm / 1e3
             wandb.run.summary["profile/compute_ms"]  = compute / 1e3
             # also save the trace for the overlap screenshot
-            trace_path = os.path.join(args.output_dir, f"trace_step{state.global_step}.json")
+            ws = state.num_processes if hasattr(state, "num_processes") else torch.distributed.get_world_size()
+            trace_path = os.path.join(args.output_dir, f"trace_ws{ws}_step{state.global_step}.json")
             self.prof.export_chrome_trace(trace_path)
             # Add the print line validate the structure of the self.prof
             print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
