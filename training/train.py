@@ -25,7 +25,6 @@ import wandb
 import yaml
 from datasets import load_dataset, IterableDataset, Features, Sequence, Value
 from torch.profiler import profile, ProfilerActivity
-from transformers import TrainerCallback
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -125,7 +124,7 @@ class InjectingTrainer(Trainer):
 # --------------------------------------------------------------------------------------
 class CommComputeProfilerCallback(TrainerCallback):
     """Profiles a few steady-state steps, logs comm% / compute% to wandb once."""
-    def __init__(self, warmup=20, active=5):
+    def __init__(self, warmup=35, active=5):
         self.warmup = warmup          # let LR re-warmup + allocator settle first
         self.active = active          # how many steps to profile
         self.prof = None
@@ -145,11 +144,22 @@ class CommComputeProfilerCallback(TrainerCallback):
         if self.done or self.prof is None:
             return
         if state.global_step >= self.warmup + self.active:
-            self.prof.__exit__(None, None, None)
-            self._summarize(state)
-            self.done = True
+            try:
+                self.prof.__exit__(None, None, None)
+                self._summarize(state, args)
+            finally:
+                self.done = True
+                self.prof = None  # release the profiler object even if summarize throw.
 
-    def _summarize(self, state):
+    def on_train_end(self, args, state, control, **kwargs):
+        if self.prof is not None and not self.done:
+            try:
+                self.prof.__exit__(None, None, None)
+            except Exception:
+                pass
+            self.prof = None
+
+    def _summarize(self, state, args):
         comm = compute = 0.0
         for evt in self.prof.key_averages():
             # CUDA-device time for this kernel across the profiled window (microseconds)
@@ -169,11 +179,10 @@ class CommComputeProfilerCallback(TrainerCallback):
             wandb.run.summary["profile/comm_ms"]     = comm / 1e3
             wandb.run.summary["profile/compute_ms"]  = compute / 1e3
             # also save the trace for the overlap screenshot
-            self.prof.export_chrome_trace(f"out/trace_step{state.global_step}.json")
-
-        # Add the print line validate the structure of the self.prof
-        print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
-
+            trace_path = os.path.join(args.output_dir, f"trace_step{state.global_step}.json")
+            self.prof.export_chrome_trace(trace_path)
+            # Add the print line validate the structure of the self.prof
+            print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
 
 def build_dataset(tokenizer, cfg):
     # Stream loading dataset
