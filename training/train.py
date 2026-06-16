@@ -24,6 +24,7 @@ import torch
 import wandb
 import yaml
 from datasets import load_dataset, IterableDataset, Features, Sequence, Value
+from torch.profiler import profile, ProfilerActivity
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -81,7 +82,7 @@ class FaultInjectionCallback(TrainerCallback):
         if torch.cuda.is_available():
             peak_gb = torch.cuda.max_memory_allocated() / 1e9
             if state.is_world_process_zero:
-                wandb.log({"mem/peak_gb": peak_gb}, step=state.global_step)
+                wandb.log({"mem/peak_gb": peak_gb})
             torch.cuda.reset_peak_memory_stats()   # so each step's peak is that step, not cumulative
 
 
@@ -115,6 +116,74 @@ class InjectingTrainer(Trainer):
 
     # Model hooks (forward/backward) for activation-NaN or gradient tampering would attach in
     # `__init__` via model.register_full_backward_hook(...) — Trainer's loop stays untouched.
+
+# --------------------------------------------------------------------------------------
+# Injection point 3: Another TrainerCallback — fires at STEP BOUNDARIES. It used to trigger
+# torch Profiler to gather data to calculate comm% and compute%.
+# It publishes the data to wandb, and export a JSON file to local tracing.
+# --------------------------------------------------------------------------------------
+class CommComputeProfilerCallback(TrainerCallback):
+    """Profiles a few steady-state steps, logs comm% / compute% to wandb once."""
+    def __init__(self, warmup=35, active=5):
+        self.warmup = warmup          # let LR re-warmup + allocator settle first
+        self.active = active          # how many steps to profile
+        self.prof = None
+        self.done = False
+
+    def on_step_begin(self, args, state, control, **kwargs):
+        if self.done:
+            return
+        if state.global_step == self.warmup:
+            self.prof = profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                record_shapes=False, with_stack=False,
+            )
+            self.prof.__enter__()
+
+    def on_step_end(self, args, state, control, **kwargs):
+        if self.done or self.prof is None:
+            return
+        if state.global_step >= self.warmup + self.active:
+            try:
+                self.prof.__exit__(None, None, None)
+                self._summarize(state, args)
+            finally:
+                self.done = True
+                self.prof = None  # release the profiler object even if summarize throw.
+
+    def on_train_end(self, args, state, control, **kwargs):
+        if self.prof is not None and not self.done:
+            try:
+                self.prof.__exit__(None, None, None)
+            except Exception:
+                pass
+            self.prof = None
+
+    def _summarize(self, state, args):
+        comm = compute = 0.0
+        for evt in self.prof.key_averages():
+            # CUDA-device time for this kernel across the profiled window (microseconds)
+            t = getattr(evt, "self_device_time_total", 0) or getattr(evt, "self_cuda_time_total", 0)
+            if t <= 0:
+                continue
+            name = evt.key.lower()
+            if any(k in name for k in ("nccl", "allgather", "all_gather",
+                                       "reduce_scatter", "allreduce", "all_reduce")):
+                comm += t
+            else:
+                compute += t
+        total = comm + compute
+        if total > 0 and state.is_world_process_zero:
+            wandb.run.summary["profile/comm_pct"]    = 100 * comm / total
+            wandb.run.summary["profile/compute_pct"] = 100 * compute / total
+            wandb.run.summary["profile/comm_ms"]     = comm / 1e3
+            wandb.run.summary["profile/compute_ms"]  = compute / 1e3
+            # also save the trace for the overlap screenshot
+            ws = state.num_processes if hasattr(state, "num_processes") else torch.distributed.get_world_size()
+            trace_path = os.path.join(args.output_dir, f"trace_ws{ws}_step{state.global_step}.json")
+            self.prof.export_chrome_trace(trace_path)
+            # Add the print line validate the structure of the self.prof
+            print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
 
 def build_dataset(tokenizer, cfg):
     # Stream loading dataset
@@ -168,6 +237,8 @@ def main():
     # Only run wandb on rank 0
     if int(os.environ.get("RANK", "0")) == 0:
         wandb.init(project="llm-infra-lab", name=run_name, config={**cfg, "fault": args.fault})
+        wandb.define_metric("fault/active", step_metric="train/global_step")
+        wandb.define_metric("mem/peak_gb",  step_metric="train/global_step")
 
     tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
@@ -213,7 +284,7 @@ def main():
         model=model,
         args=targs,
         train_dataset=train_ds,
-        callbacks=[FaultInjectionCallback(fault)],
+        callbacks=[FaultInjectionCallback(fault), CommComputeProfilerCallback(warmup=35, active=5)],
         fault=fault,
     )
     trainer.train()
