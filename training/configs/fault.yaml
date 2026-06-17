@@ -15,7 +15,7 @@ weight_decay: 0.1
 max_grad_norm: 1.0
 
 logging_steps: 5
-save_steps: 50                       # save before injection step so corrupt_ckpt has a target
+save_steps: 20                       # save before injection step so corrupt_ckpt has a target
 
 # NOTE: the FSDP2 sharding knobs live in train.py's TrainingArguments.fsdp_config, not here:
 #   - activation_checkpointing: the first lever when hit OOM (trades compute for memory)
