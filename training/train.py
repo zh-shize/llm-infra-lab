@@ -17,6 +17,7 @@ Single-GPU dry run:
 import argparse
 import hashlib
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -41,8 +42,11 @@ class FaultCfg:
     """A single fault, gated. `kind == 'none'` is the clean baseline."""
     kind: str = "none"
     at_step: int = 50          # when to start injecting
-    straggler_sleep_s: float = 2.0
+    straggler_sleep_s: float = 3.0
     rank_to_kill: int = 1
+
+    def active_at(self, step: int) -> bool:
+        return self.kind != "none" and step >= self.at_step
 
 
 # --------------------------------------------------------------------------------------
@@ -64,14 +68,21 @@ class FaultInjectionCallback(TrainerCallback):
             return
 
         if self.fault.kind == "straggler" and torch.distributed.is_initialized() \
+                and self.fault.active_at(state.global_step) \
                 and torch.distributed.get_rank() == self.fault.rank_to_kill:
-            # TODO: sleep this rank to create a straggler; then diagnose the collective stall.
+            # sleep this rank to create a straggler; then diagnose the collective stall.
+            print(f"[fault] rank {torch.distributed.get_rank()} stalling "
+                  f"{self.fault.straggler_sleep_s}s at step {state.global_step}", flush=True)
             time.sleep(self.fault.straggler_sleep_s)
         elif self.fault.kind == "kill_rank" and torch.distributed.is_initialized() \
+                and self.fault.active_at(state.global_step) \
                 and torch.distributed.get_rank() == self.fault.rank_to_kill:
-            # TODO: raise/os._exit here to simulate a dead rank; watch the NCCL watchdog timeout,
+            # raise/os._exit here to simulate a dead rank; watch the NCCL watchdog timeout,
             #            then build the fault-tolerant resume from the sharded (DCP) checkpoint.
-            raise RuntimeError("injected rank death")  # placeholder
+            print(f"[fault] rank {torch.distributed.get_rank()} dying (os._exit) "
+                  f"at step {state.global_step}", flush=True)
+            sys.stdout.flush(); sys.stderr.flush()
+            os._exit(1)     # abrupt death, no cleanup -> survivors hang at next collective
 
     def on_save(self, args, state, control, **kwargs):
         if self.fault.kind == "corrupt_ckpt" and state.global_step >= self.fault.at_step:
@@ -108,10 +119,12 @@ class InjectingTrainer(Trainer):
             pass
         out = super().compute_loss(model, inputs, return_outputs=True, **kw)
         loss, outputs = out if isinstance(out, tuple) else (out, None)
-        if self.fault.kind == "nan_loss" and self.state.global_step >= self.fault.at_step:
-            # TODO: poison the loss, then practice the NaN-loss debugging checklist
-            #            (loss scaling, layernorm/softmax stability, bad batch).
-            loss = loss * float("nan")
+
+        # --- nan_loss injection (fires on all ranks past at_step) ---
+        if self.fault.kind == "nan_loss" and self.fault.active_at(self.state.global_step):
+            if self.state.is_world_process_zero:
+                print(f"[fault] injecting nan_loss at step {self.state.global_step}", flush=True)
+            loss = loss * float("nan")   # contaminate -> NaN grads -> NaN weights
         return (loss, outputs) if return_outputs else loss
 
     # Model hooks (forward/backward) for activation-NaN or gradient tampering would attach in
@@ -229,6 +242,8 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--fault", default="none", choices=FAULTS)
     p.add_argument("--at-step", type=int, default=50)
+    p.add_argument("--resume-from", default=None,
+                    help="path to a checkpoint dir to resume from, or 'latest'")
     args = p.parse_args()
     cfg = yaml.safe_load(open(args.config))
     fault = FaultCfg(kind=args.fault, at_step=args.at_step)
@@ -287,7 +302,13 @@ def main():
         callbacks=[FaultInjectionCallback(fault), CommComputeProfilerCallback(warmup=35, active=5)],
         fault=fault,
     )
-    trainer.train()
+
+    # Handle training resume from a checkpoint
+    resume = args.resume_from
+    if resume == "latest":
+        resume = True            # Trainer picks the newest checkpoint in output_dir
+
+    trainer.train(resume_from_checkpoint=resume)   # None -> fresh start (normal runs)
 
 
 if __name__ == "__main__":
