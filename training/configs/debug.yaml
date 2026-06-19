@@ -1,5 +1,5 @@
 model: HuggingFaceTB/SmolLM3-3B-Base
-output_dir: ./out/fsdp2
+output_dir: ./out/debug
 
 max_steps: 5
 per_device_train_batch_size: 2      # global batch = 2 * grad_accum(8) * 8 gpus = 128 sequences
