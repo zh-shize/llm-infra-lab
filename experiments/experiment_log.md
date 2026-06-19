@@ -104,6 +104,91 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   * Total cost: %15.92 / 60 * 106 = $28.13
   * Note: The RUN-002 and RUN-003 map to the Burst 1 Phase 1 row in the [Cost ledger](#cost-ledger). The total $81.57 = RUN-002 cost ($30.51) + RUN-003 cost ($28.13) + Time for Setup/Issue Fix/Data Sync at Termination ($22.93)
 
+
+### RUN-004
+- **Date:** 2026-06-17
+- **Goal:** Run Scaling Tests for num_processes 1/2/4/8 GPUs
+- **Instance:** 8xA100(80GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - max_steps: 100
+  - TP: OFF
+  - global batch: 128 (per_device_train_batch_size: 2 / gradient_accumulation_steps: 8)
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): OFF
+  - CPU offload (on/off): OFF
+  - torch Profiler: ON
+- **Command:**: 
+  - `CUDA_VISIBLE_DEVICES=0 accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `CUDA_VISIBLE_DEVICES=0,1 accelerate launch --num_processes 2 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --num_processes 4 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 --debug-sync | tee sync_debug.log`
+- **Stack versions:** PyTorch: 2.12.1+cu130 | CUDA: 13.0 | NCCL: (2, 29, 7) | transformers 5.12.1 | accelerate 1.14.0
+- **Metrics:**
+  - ws1 run: tokens/sec ~5894 tokens/sec· MFU 36.95% · peak mem/GPU ~73GB· step time 5.56s · comm 0% · compute 100%
+  - ws2 run: tokens/sec ~13682 tokens/sec · MFU 42.89% · peak mem/GPU ~53GB· step time 4.79s · comm 1.92% · compute 98.08%
+  - ws4 run: tokens/sec ~26587 tokens/sec · MFU 41.67% · peak mem/GPU ~42.94GB· step time 4.93s · comm 2.38% · compute 97.62%
+  - ws8 run: tokens/sec ~48545 tokens/sec · MFU 38.04% · peak mem/GPU ~37.94GB · step time 5.40 · comm hidden 26.7% · comm exposed 1.8% · compute 71.5%
+  - ws8 run without profiler table print: tokens/sec · MFU % · peak mem/GPU · step time · comm % · compute %
+- **Observations:**
+- **Incidents spawned:**
+  - For `--num_processes 1` run, GPU OOM at bacth 4, accum 4 and activation OFF. So lower the batch to 2, accum 8 and activation ON for the scaling tests.
+  - The first `--num_processes 1` run, the comm%/compute% is not shown in wandb. Broaden the comm keywords to include `fsdp/post_backward_reduce/c10d` so the FSDP collectives are classified as comm, and the next run captures the correct comm%/compute% data
+- Cost:
+  * 8xA100(80GB SXM4) rate at $/hour. Total runtime:  mins ().
+  * Total cost: $22.32/hour / 60 * 115 mins = $30.51
+
+
+### RUN-005
+- **Date:** 2026-06-17
+- **Goal:** Run Memory/Thoughput Performance Test
+- **Instance:** 8xA100(80GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - max_steps: 100
+  - TP: OFF
+  - global batch: 128 
+    - First run: per_device_train_batch_size: 4 / gradient_accumulation_steps: 4 / activation checkpointing OFF
+    - Second run: per_device_train_batch_size: 8 / gradient_accumulation_steps: 2 / activation checkpointing OFF (OOM)
+    - Third run: per_device_train_batch_size: 16 / gradient_accumulation_steps: 1 / activation checkpointing OFF (Will OOM)
+    - 4th run: - Third run: per_device_train_batch_size: 4 / gradient_accumulation_steps: 4 / activation checkpointing ON
+    - 5th run: - Third run: per_device_train_batch_size: 8 / gradient_accumulation_steps: 2 / activation checkpointing ON
+    - 6th run: - Third run: per_device_train_batch_size: 16 / gradient_accumulation_steps: 1 / activation checkpointing ON
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): OFF and ON (check above)
+  - CPU offload (on/off): OFF
+  - torch Profiler: OFF
+- **Command:**:
+  - `accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log` (For all runs)
+- **Stack versions:** PyTorch: 2.12.1+cu130 | CUDA: 13.0 | NCCL: (2, 29, 7) | transformers 5.12.1 | accelerate 1.14.0
+- **Metrics:**
+  - First run: tokens/sec 54274 tok/sec · MFU 42.53% · peak mem/GPU ~63.65GB · step time 4.83s/it · comm % · compute %
+  - 4th run: tokens/sec 45354 tok/sec · MFU 35.54% · peak mem/GPU ~29.8GB · step time 5.78s/it · comm % · compute %
+  - 5th run: tokens/sec 48726 tok/sec · MFU 38.18% · peak mem/GPU ~47.38GB · step time 5.38s/it · comm % · compute %
+  - 6th run: tokens/sec 49275 tok/sec · MFU 38.61% · peak mem/GPU ~75.85GB · step time 5.32s/it · comm % · compute %
+- **Observations:**
+- **Incidents spawned:**
+  - For `--num_processes 1` run, GPU OOM at bacth 4, accum 4 and activation OFF. So lower the batch to 2, accum 4 and activation ON for the scaling tests.
+- Cost:
+  * 8xA100(80GB SXM4) rate at $/hour. Total runtime:  mins ().
+  * Total cost: $22.32/hour / 60 * 115 mins = $30.51
+
+2. The memory/throughput and checkpointing-ON-vs-OFF runs explained:
+These are different configs at a fixed GPU count (all 8 GPUs), as opposed to the scaling sweep (fixed config, varying GPU count). Two separate characterizations:
+
+Memory/throughput table: run a few batch sizes at 8 GPUs and record peak memory + tokens/sec for each. On 80GB you can push batch higher than the 40GB cards allowed — e.g. batch 4, 8, 16 — and see where throughput plateaus and where memory fills. This gives you the "how does batch size trade memory for throughput on this hardware" curve. It's the 80GB version of the table you started on 40GB (which had the batch-2-vs-batch-4 + OOM data points).
+Checkpointing ON-vs-OFF: the same config (say batch 4, 8 GPUs) run twice — once activation_checkpointing: True, once False — to measure the recompute tax in isolation. On 40GB you couldn't do this cleanly (batch 4 OFF wouldn't fit), but on 80GB both fit, so you get the clean same-batch comparison: how much slower is ON than OFF when you're not memory-bound. That's the experiment that confirms "checkpointing is a ~30% tax when you don't need it" — the flip side of your counterintuitive 40GB result where it was a win. Together, the 40GB "checkpointing helped" and the 80GB "checkpointing taxed" results tell the full story: it depends on whether memory is the binding constraint.
+
+So: scaling sweep = vary GPU count; memory/throughput = vary batch size at 8 GPUs; checkpointing = same config, flip the one flag. Three different axes, three different plots.
+
+
 ---
 
 ## Inference runs

@@ -136,7 +136,7 @@ class CommComputeProfilerCallback(TrainerCallback):
         if state.global_step == self.warmup:
             self.prof = profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                record_shapes=False, with_stack=False,
+                record_shapes=False, with_stack=True,
             )
             self.prof.__enter__()
 
@@ -167,8 +167,7 @@ class CommComputeProfilerCallback(TrainerCallback):
             if t <= 0:
                 continue
             name = evt.key.lower()
-            if any(k in name for k in ("nccl", "allgather", "all_gather",
-                                       "reduce_scatter", "allreduce", "all_reduce")):
+            if "nccldevkernel" in name.lower():
                 comm += t
             else:
                 compute += t
@@ -229,7 +228,13 @@ def main():
     p.add_argument("--config", required=True)
     p.add_argument("--fault", default="none", choices=FAULTS)
     p.add_argument("--at-step", type=int, default=50)
+    p.add_argument("--debug-sync", action="store_true",   # diagnostic flag, off by default
+                   help="warn on implicit D2H syncs; DO NOT use during timing runs")
     args = p.parse_args()
+
+    if args.debug_sync:
+        torch.cuda.set_sync_debug_mode("warn")
+
     cfg = yaml.safe_load(open(args.config))
     fault = FaultCfg(kind=args.fault, at_step=args.at_step)
 
@@ -277,6 +282,7 @@ def main():
             "activation_checkpointing": True,        # keep on — the experiment batch-4 win
             # "cpu_offload": True,                   # a memory-vs-throughput tradeoff to study
             # removed: use_orig_params (FSDP1 no-op), fsdp_auto_wrap_policy (redundant + wrong key form)
+            "logging_nan_inf_filter": False,
         },
     )
 
