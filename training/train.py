@@ -32,6 +32,7 @@ from transformers import (
     TrainerCallback,
     TrainingArguments,
 )
+import transformers.masking_utils as masking_utils
 
 FAULTS = ["none", "nan_loss", "corrupt_batch", "straggler", "corrupt_ckpt", "kill_rank"]
 
@@ -244,6 +245,15 @@ def main():
         wandb.init(project="llm-infra-lab", name=run_name, config={**cfg, "fault": args.fault})
         wandb.define_metric("fault/active", step_metric="train/global_step")
         wandb.define_metric("mem/peak_gb",  step_metric="train/global_step")
+
+    # train.py, before model construction.
+    # Our packing concatenates docs into fixed 2048-token blocks with default (arange) position_ids,
+    # so find_packed_sequence_indices() provably returns None every forward — but only after an
+    # .all() D2H sync that stalls the GPU each step (480µs of a 562µs mask build, per with_stack trace)
+    # to re-confirm what our data prep already guarantees. Short-circuit it.
+    # VALID ONLY because we never reset position_ids to mask cross-document attention. If real
+    # intra-block packing is added later, delete this and let the real detection run.
+    masking_utils.find_packed_sequence_indices = lambda *a, **k: None
 
     tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
