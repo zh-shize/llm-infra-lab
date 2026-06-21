@@ -134,6 +134,16 @@ class CommComputeProfilerCallback(TrainerCallback):
     def on_step_begin(self, args, state, control, **kwargs):
         if self.done:
             return
+
+        # import traceback
+        # original_is_nonzero = torch.is_nonzero
+        # def debug_is_nonzero(t):
+        #     if state.is_world_process_zero:
+        #         print("is_nonzero called at:")
+        #         traceback.print_stack()
+        #     return original_is_nonzero(t)
+        # torch.is_nonzero = debug_is_nonzero
+
         if state.global_step == self.warmup:
             self.prof = profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
@@ -279,6 +289,9 @@ def main():
         remove_unused_columns=False,
         save_steps=cfg["save_steps"],
         report_to="wandb",
+
+        dataloader_num_workers=4,
+        dataloader_prefetch_factor=2,
         # ---- FSDP2 via Accelerate. Configure sharding EXPLICITLY. ----
         fsdp="full_shard auto_wrap",
         fsdp_config={
