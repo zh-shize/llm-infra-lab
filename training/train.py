@@ -147,7 +147,7 @@ class CommComputeProfilerCallback(TrainerCallback):
         if state.global_step == self.warmup:
             self.prof = profile(
                 activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-                record_shapes=False, with_stack=True,
+                record_shapes=False, with_stack=False,
             )
             self.prof.__enter__()
 
