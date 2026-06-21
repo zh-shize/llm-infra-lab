@@ -193,46 +193,52 @@ class CommComputeProfilerCallback(TrainerCallback):
             trace_path = os.path.join(args.output_dir, f"trace_ws{ws}_step{state.global_step}.json")
             self.prof.export_chrome_trace(trace_path)
             # Add the print line validate the structure of the self.prof
-            print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
+            # print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
 
 def build_dataset(tokenizer, cfg):
+    from datasets import load_from_disk
+    ds = load_from_disk(cfg["packed_data_dir"])
     # Stream loading dataset
-    ds = load_dataset(
-        "HuggingFaceFW/fineweb-edu",
-        name="sample-10BT",
-        split="train",
-        streaming=True
-    )
+    # ds = load_dataset(
+    #     "HuggingFaceFW/fineweb-edu",
+    #     name="sample-10BT",
+    #     split="train",
+    #     streaming=True
+    # )
 
-    max_seq_len = cfg["max_seq_len"]
+    # max_seq_len = cfg["max_seq_len"]
 
-    def tokenize_and_pack():
-        # Used to store the remain token between batches
-        buffer = []
+    # def tokenize_and_pack():
+    #     # Used to store the remain token between batches
+    #     buffer = []
 
-        for example in ds:
-            tokens = tokenizer.encode(example["text"])
-            buffer.extend(tokens)
-            # Keep slicing from the buffer
-            while len(buffer) >= max_seq_len:
-                block = buffer[:max_seq_len]
-                buffer = buffer[max_seq_len:]
-                yield {
-                    "input_ids": block,
-                    "labels": block[:]  # The lable is the input block itself
-                }
-        # If the remaining tokens in the buffer is not enough to build a block, throw them away.
+    #     for example in ds:
+    #         tokens = tokenizer.encode(example["text"])
+    #         buffer.extend(tokens)
+    #         # Keep slicing from the buffer
+    #         while len(buffer) >= max_seq_len:
+    #             block = buffer[:max_seq_len]
+    #             buffer = buffer[max_seq_len:]
+    #             yield {
+    #                 "input_ids": block,
+    #                 "labels": block[:]  # The lable is the input block itself
+    #             }
+    #     # If the remaining tokens in the buffer is not enough to build a block, throw them away.
 
-    # Use from_generator to create IterableDataset, and keep the original features.
-    packed_ds = IterableDataset.from_generator(
-        tokenize_and_pack,
-        # Optional: set features to clarify data type to avoid Trainer failures
-        features=Features({
-            "input_ids": Sequence(Value("int64"), length=max_seq_len),
-            "labels": Sequence(Value("int64"), length=max_seq_len)
-        })
-    )
-    return packed_ds
+    # n_shards = 4
+    # shards = [ds.shard(num_shards=n_shards, index=i) for i in range(n_shards)]
+
+    # # Use from_generator to create IterableDataset, and keep the original features.
+    # packed_ds = IterableDataset.from_generator(
+    #     tokenize_and_pack,
+    #     # Optional: set features to clarify data type to avoid Trainer failures
+    #     features=Features({
+    #         "input_ids": Sequence(Value("int64"), length=max_seq_len),
+    #         "labels": Sequence(Value("int64"), length=max_seq_len)
+    #     }),
+    #     gen_kwargs={"shard_streams": shards},        # HF fans these out across workers
+    # )
+    return ds
 
 def main():
     p = argparse.ArgumentParser()

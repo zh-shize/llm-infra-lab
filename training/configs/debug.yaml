@@ -14,3 +14,5 @@ max_grad_norm: 1.0
 
 logging_steps: 1
 save_steps: 1000
+
+packed_data_dir： ./data/fineweb_packed_2048
