@@ -13,9 +13,9 @@ Folds in the rules locked this session:
   * comm% is VOLUME (kernel-time ratio); exposed% is the critical-path stall
   * self-calibration: comm+compute ≈ "Self CUDA time total"; buckets sum to span
 Usage:
-    python analyze_traces.py                       # auto-glob trace_ws*_step*.json in cwd
-    python analyze_traces.py path1.json path2.json # explicit files
-    python analyze_traces.py --steps 5             # window covers N optimizer steps (for per-step)
+    python -m training.evaluation.analyze_traces                       # auto-glob trace_ws*_step*.json in cwd
+    python -m training.evaluation.analyze_traces path1.json path2.json # explicit files
+    python -m training.evaluation.analyze_traces --steps 5             # window covers N optimizer steps (for per-step)
 Per-step figures use --steps (profiler active window; default 5). Treat per-step step-time
 from a PROFILED trace as perturbed — pull the official step time from a profiler-off run.
 """
@@ -27,17 +27,10 @@ import os
 import re
 import sys
 
+from training.evaluation.trace_io import load_trace as load_events
 
-# ----------------------------- trace loading ------------------------------- #
 
-def load_events(path):
-    """Return the traceEvents list from a chrome-trace JSON (handles dict or bare list)."""
-    with open(path) as f:
-        data = json.load(f)
-    if isinstance(data, dict):
-        return data.get("traceEvents", data.get("events", []))
-    return data
-
+# ----------------------------- helper function ------------------------------- #
 
 def is_gpu_kernel(e):
     # Device-side kernels carry cat == "kernel". This is the single filter that
@@ -218,7 +211,7 @@ def print_reports(results, steps):
         print(f"    idle                {ms(u['idle']):10.1f} ms  "
               f"({r['idle_pct']:5.1f}%)")
         bs = ms(u['comp_only'] + u['hidden'] + u['exposed'] + u['idle'])
-        if u['comm_wall'] != 0.0:
+        if abs(u['comm_wall']) > 1e-9:
             print(f"    comm wall-clock :   {ms(u['comm_wall']):10.1f} ms   exposed fraction = {100*ms(u['exposed'])/ms(u['comm_wall']):5.1f}%")
         print(f"    bucket sum          {bs:10.1f} ms  (== span {ms(u['span']):.1f}: "
               f"{'OK' if r['bucket_sum_ok'] else 'MISMATCH'})")

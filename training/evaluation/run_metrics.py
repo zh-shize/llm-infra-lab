@@ -159,7 +159,8 @@ def main():
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
-    out = analyze(open(args.logfile).read(), args)
+    with open(args.logfile) as f:
+        out = analyze(f.read(), args)
     print(json.dumps(out, indent=2)) if args.json else pretty(out)
 
 

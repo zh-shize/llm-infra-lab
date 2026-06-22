@@ -25,20 +25,14 @@ Why there are TWO different sums below — this distinction is the whole point:
     torch.profiler. If it doesn't, the filter is wrong.
 
 Usage:
-    python check_single_trace.py trace_ws8_step40.json
-    python check_single_trace.py                       # defaults to a hardcoded filename
+    python -m training.evaluation.check_single_trace trace_ws8_step40.json
+    python -m training.evaluation.check_single_trace                       # defaults to a hardcoded filename
 """
 
 import json
 import sys
 from collections import defaultdict
-
-
-def load_trace(path):
-    """Return the traceEvents list from a chrome-trace JSON (dict-wrapped or a bare list)."""
-    with open(path) as f:
-        data = json.load(f)
-    return data.get("traceEvents", []) if isinstance(data, dict) else data
+from training.evaluation.trace_io import load_trace   # shared strict loader (raises on a non-trace file)
 
 
 def kernel_time_by_name(events):
