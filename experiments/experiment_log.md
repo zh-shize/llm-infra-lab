@@ -79,7 +79,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 
 ### RUN-003
 - **Date:** 2026-06-11
-- **Goal:** Run FSDP2 training loop in 8 GPUs, lower the GPU membory by activating activation checkpointing
+- **Goal:** Run FSDP2 training loop in 8 GPUs, lower the GPU memory by activating activation checkpointing
 - **Instance:** 8xA100(40GB SXM4)
 - **Config:**
   - model: HuggingFaceTB/SmolLM3-3B-Base
@@ -126,7 +126,17 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   - `CUDA_VISIBLE_DEVICES=0,1 accelerate launch --num_processes 2 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
   - `CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --num_processes 4 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
   - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
-  - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 --debug-sync | tee sync_debug.log`
+
+  - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1| tee sync_debug.log`
+
+  - `WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none`
+  - `WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/debug.yaml --fault none --debug-sync 2>&1 | tee out/run_debug_$(date +%Y%m%d_%H%M%S).log`
+  - `WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+
+  - `WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/debug.yaml --fault none 2>&1 | tee out/run_debug_$(date +%Y%m%d_%H%M%S).log`
+
+  - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S)_without_dataloader_fix.log`
+  - `WANDB_MODE=offline accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S)_with_dataloader_fix.log`
 - **Stack versions:** PyTorch: 2.12.1+cu130 | CUDA: 13.0 | NCCL: (2, 29, 7) | transformers 5.12.1 | accelerate 1.14.0
 - **Metrics:**
   - ws1 run: tokens/sec ~5894 tokens/sec· MFU 36.95% · peak mem/GPU ~73GB· step time 5.56s · comm 0% · compute 100%

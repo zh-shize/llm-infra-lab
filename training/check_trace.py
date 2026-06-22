@@ -1,7 +1,7 @@
 import json
 from collections import defaultdict
 
-with open("trace_ws1_step40_no_print.json") as f:
+with open("trace_ws8_step40_debug_with_fix.json") as f:
     trace = json.load(f)
 
 # chrome trace events: each has "name", "dur" (microseconds), "ph" (phase)
