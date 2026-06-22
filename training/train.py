@@ -16,7 +16,9 @@ Single-GPU dry run:
 
 import argparse
 import hashlib
+import json
 import os
+import statistics
 import time
 from dataclasses import dataclass
 
@@ -195,6 +197,58 @@ class CommComputeProfilerCallback(TrainerCallback):
             # Add the print line validate the structure of the self.prof
             # print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
 
+# --------------------------------------------------------------------------------------
+# Injection point 4: Another TrainerCallback — fires at STEP BOUNDARIES.
+# It tracks the training step tiem and calculate the run metrics including MFU, tokens/sec etc.
+# --------------------------------------------------------------------------------------
+class StepTimeCallback(TrainerCallback):
+    """Records true per-step wall time (steady-state), excluding save steps.
+    Writes step_times.json to output_dir at train end. For MFU/tok-s use the median."""
+    def __init__(self, warmup=20):
+        self.warmup = warmup
+        self.t = None
+        self.times = []          # (global_step, dt_seconds, is_save_step)
+
+    def on_step_begin(self, args, state, control, **kw):
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()     # so dt is true GPU step time, not launch-queue time
+        self.t = time.perf_counter()
+
+    def on_step_end(self, args, state, control, **kw):
+        if self.t is None:
+            return
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        dt = time.perf_counter() - self.t
+        is_save = (state.global_step % args.save_steps == 0)
+        self.times.append((state.global_step, dt, is_save))
+
+    def on_train_end(self, args, state, control, **kw):
+        if not state.is_world_process_zero:
+            return
+        # steady-state = after warmup, excluding save steps
+        steady = [dt for (s, dt, sv) in self.times if s > self.warmup and not sv]
+        if steady:
+            med = statistics.median(steady)
+            gb = args.per_device_train_batch_size * args.gradient_accumulation_steps \
+                 * state.num_processes
+            seq = 2048   # set to your max_seq_len
+            tok_s = gb * seq / med
+            N = 3.26e9
+            mfu = 6 * N * tok_s / (state.num_processes * 312e12)
+            summary = {
+                "steady_step_time_median_s": round(med, 4),
+                "steady_step_time_min_s": round(min(steady), 4),
+                "n_steady_steps": len(steady),
+                "tokens_per_s": round(tok_s),
+                "mfu": round(mfu, 4),
+                "note": "steady-state median, save steps excluded; for MFU/tok-s only",
+            }
+            print("[step-time]", json.dumps(summary, indent=2))
+            with open(os.path.join(args.output_dir, "step_times.json"), "w") as f:
+                json.dump({"summary": summary, "per_step": self.times}, f, indent=2)
+
+
 def build_dataset(tokenizer, cfg):
     from datasets import load_from_disk
     ds = load_from_disk(cfg["packed_data_dir"])
@@ -319,7 +373,7 @@ def main():
         model=model,
         args=targs,
         train_dataset=train_ds,
-        callbacks=[FaultInjectionCallback(fault), CommComputeProfilerCallback(warmup=35, active=5)],
+        callbacks=[FaultInjectionCallback(fault), CommComputeProfilerCallback(warmup=35, active=5), StepTimeCallback(warmup=20)],
         fault=fault,
     )
     trainer.train()
