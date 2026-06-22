@@ -39,26 +39,28 @@ llm-infra-lab/
 ├── training/
 │   ├── train.py                     # continued pretraining: Trainer + FSDP2 + fault-injection harness
 │   ├── verify_fsdp2.py              # minimal raw fully_shard loop — differential diagnosis
-│   └── configs/                     # dryrun.yaml (1-GPU smoke test); fsdp2.yaml (the 8×GPU run)
+│   ├── configs/                     # dryrun.yaml (1-GPU smoke test); fsdp2.yaml (the 8×GPU run)
+│   └── evaluation/                  # scripts to analyze performance test results.
 ├── inference/
 │   ├── loadgen/loadgen.py           # async load generator: streaming TTFT/ITL/TPOT, open & closed loop
 │   ├── profile_prefill_decode.py    # vLLM kernel timeline: prefill vs decode, PagedAttention cost
 │   └── nginx/upstream.conf          # multi-instance LB for the tail-at-scale experiment
 ├── infra/
 │   └── observability/               # docker-compose: dcgm-exporter + Prometheus + Grafana
-└── experiments/
-    └── experiment_log.md            # one row per run; compute cost ledger
+├── experiments/
+│    └── experiment_log.md           # one row per run; compute cost ledger
+└── tests/                           # unit and integration tests
 ```
 
 ## Quickstart
 
 ```bash
 # 0. Environment
-pip install "transformers>=4.53" accelerate datasets torch wandb pyyaml aiohttp vllm deepspeed
+pip install "numpy<2" "transformers>=4.53" accelerate datasets torch wandb pyyaml aiohttp vllm deepspeed pytest
 wandb login
 
 # 1. Single-GPU dry run — prove a clean baseline BEFORE renting the node
-python training/train.py --config training/configs/dryrun.yaml --fault none
+accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none
 
 # 2. Differential-diagnosis reference loop (multi-GPU)
 torchrun --nproc_per_node=8 training/verify_fsdp2.py --steps 50
@@ -76,6 +78,12 @@ python inference/loadgen/loadgen.py --mode closed --concurrency 1,2,4,8,16,32,64
 
 # 6. Prefill/decode kernel timeline (view trace in Perfetto)
 VLLM_TORCH_PROFILER_DIR=./vllm_traces python inference/profile_prefill_decode.py
+```
+
+### Run test suits
+
+```bash
+pytest tests/ -v
 ```
 
 ## Experiments
