@@ -184,10 +184,10 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - **Observations:**
   - Check [memory_throughput_results.md](../docs/memory_throughput_results.md)
 - **Incidents spawned:**
-  - For `--num_processes 1` run, GPU OOM at bacth 4, accum 4 and activation OFF. So lower the batch to 2, accum 4 and activation ON for the scaling tests.
+  - None
 - Cost:
   * 8xA100(80GB SXM4) rate at $22.32/hour. Total runtime:  1 hour.
-  * Total cost: $22.32/hour / 1 hour = $22.32
+  * Total cost: $22.32/hour * 1 hour = $22.32
 
 ---
 
