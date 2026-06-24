@@ -6,16 +6,16 @@ output_dir: ./out/fsdp2_fault
 max_steps: 100
 per_device_train_batch_size: 4       # global batch = 4 * grad_accum(4) * 8 gpus = 128 sequences
 gradient_accumulation_steps: 4
-max_seq_len: 2048                    # bump to 4096 once activation checkpointing is on (see below)
+max_seq_len: 2048
 
 # Continuation hyperparameters: small LR + short re-warmup (NOT from-scratch values).
 learning_rate: 2.0e-5
-warmup_steps: 50
+warmup_steps: 20
 weight_decay: 0.1
 max_grad_norm: 1.0
 
 logging_steps: 5
-save_steps: 50                       # save before injection step so corrupt_ckpt has a target
+save_steps: 20                       # save before injection step so corrupt_ckpt has a target
 
 packed_data_dir: ./data/fineweb_packed_2048
 

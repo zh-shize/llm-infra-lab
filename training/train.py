@@ -17,6 +17,7 @@ Single-GPU dry run:
 import argparse
 import hashlib
 import os
+import sys
 import time
 from dataclasses import dataclass
 from datasets import load_from_disk
@@ -41,9 +42,11 @@ class FaultCfg:
     """A single fault, gated. `kind == 'none'` is the clean baseline."""
     kind: str = "none"
     at_step: int = 50          # when to start injecting
-    straggler_sleep_s: float = 2.0
+    straggler_sleep_s: float = 3.0
     rank_to_kill: int = 1
 
+    def active_at(self, step: int) -> bool:
+        return self.kind != "none" and step >= self.at_step
 
 # --------------------------------------------------------------------------------------
 # Injection point 1: TrainerCallback — fires at STEP BOUNDARIES. It does NOT give the
@@ -58,31 +61,39 @@ class FaultInjectionCallback(TrainerCallback):
         active = int(state.global_step >= self.fault.at_step and self.fault.kind != "none")
         # Fault marker -> wandb. Shaded bands in the A/B overlay come from this.
         if state.is_world_process_zero:
-            wandb.log({"fault/active": active})   # no explicit step — rides the Trainer's step axis
+            wandb.log({"fault/active": active, "train/global_step": state.global_step})   # no explicit step — rides the Trainer's step axis
 
         if not active:
             return
 
         if self.fault.kind == "straggler" and torch.distributed.is_initialized() \
+                and self.fault.active_at(state.global_step) \
                 and torch.distributed.get_rank() == self.fault.rank_to_kill:
-            # TODO: sleep this rank to create a straggler; then diagnose the collective stall.
+            # sleep this rank to create a straggler; then diagnose the collective stall.
+            print(f"[fault] rank {torch.distributed.get_rank()} stalling "
+                  f"{self.fault.straggler_sleep_s}s at step {state.global_step}", flush=True)
             time.sleep(self.fault.straggler_sleep_s)
         elif self.fault.kind == "kill_rank" and torch.distributed.is_initialized() \
+                and self.fault.active_at(state.global_step) \
                 and torch.distributed.get_rank() == self.fault.rank_to_kill:
-            # TODO: raise/os._exit here to simulate a dead rank; watch the NCCL watchdog timeout,
-            #            then build the fault-tolerant resume from the sharded (DCP) checkpoint.
-            raise RuntimeError("injected rank death")  # placeholder
+            # raise/os._exit here to simulate a dead rank; watch the NCCL watchdog timeout,
+            #        then build the fault-tolerant resume from the sharded (DCP) checkpoint.
+            print(f"[fault] rank {torch.distributed.get_rank()} dying (os._exit) "
+                  f"at step {state.global_step}", flush=True)
+            sys.stdout.flush(); sys.stderr.flush()
+            os._exit(1)     # abrupt death, no cleanup -> survivors hang at next collective
 
     def on_save(self, args, state, control, **kwargs):
         if self.fault.kind == "corrupt_ckpt" and state.global_step >= self.fault.at_step:
             # TODO: truncate/corrupt a shard file here, then diagnose the load failure on resume.
             pass
 
+    # on_step_end — global_step has ALREADY incremented; use step-1 to match the step that just ran
     def on_step_end(self, args, state, control, **kwargs):
         if torch.cuda.is_available():
             peak_gb = torch.cuda.max_memory_allocated() / 1e9
             if state.is_world_process_zero:
-                wandb.log({"mem/peak_gb": peak_gb})
+                wandb.log({"mem/peak_gb": peak_gb, "train/global_step": state.global_step - 1})
             torch.cuda.reset_peak_memory_stats()   # so each step's peak is that step, not cumulative
 
 
@@ -102,16 +113,23 @@ class InjectingTrainer(Trainer):
             h = hashlib.md5(inputs["input_ids"].cpu().numpy().tobytes()).hexdigest()[:8]
             print(f"rank {rank} step {self.state.global_step} data {h}")
 
-        if self.fault.kind == "corrupt_batch" and self.state.global_step >= self.fault.at_step:
-            # TODO: corrupt `inputs` (e.g. inject inf into input_ids/labels) and diagnose the
-            #            downstream NaN. Or do this at the data layer for an even cleaner separation.
-            pass
+        if self.fault.kind == "corrupt_batch" and self.fault.active_at(self.state.global_step):
+            # inject an out-of-vocab / garbage token id to trigger an embedding-index or NaN-downstream failure
+            if self.state.is_world_process_zero:
+                print(f"[fault] corrupting batch at step {self.state.global_step}", flush=True)
+            inputs = dict(inputs)  # don't mutate the cached batch in place
+            bad = inputs["input_ids"].clone()
+            bad[0, 0] = 10_000_000  # >> vocab size -> embedding lookup out of range
+            inputs["input_ids"] = bad
+
         out = super().compute_loss(model, inputs, return_outputs=True, **kw)
         loss, outputs = out if isinstance(out, tuple) else (out, None)
-        if self.fault.kind == "nan_loss" and self.state.global_step >= self.fault.at_step:
-            # TODO: poison the loss, then practice the NaN-loss debugging checklist
+        if self.fault.kind == "nan_loss" and self.fault.active_at(self.state.global_step):
+            # poison the loss, then practice the NaN-loss debugging checklist
             #            (loss scaling, layernorm/softmax stability, bad batch).
-            loss = loss * float("nan")
+            if self.state.is_world_process_zero:
+                print(f"[fault] injecting nan_loss at step {self.state.global_step}", flush=True)
+            loss = loss * float("nan")   # contaminate -> NaN grads -> NaN weights
         return (loss, outputs) if return_outputs else loss
 
     # Model hooks (forward/backward) for activation-NaN or gradient tampering would attach in
@@ -197,6 +215,8 @@ def main():
     p.add_argument("--at-step", type=int, default=50)
     p.add_argument("--debug-sync", action="store_true",   # diagnostic flag, off by default
                    help="warn on implicit D2H syncs; DO NOT use during timing runs")
+    p.add_argument("--resume-from", default=None,
+                    help="path to a checkpoint dir to resume from, or 'latest'")
     args = p.parse_args()
 
     if args.debug_sync:
@@ -258,6 +278,16 @@ def main():
 
     train_ds = build_dataset(cfg)
 
+    # max_seq_len is set by pretokenize.py and baked into the packed data; the config value must MATCH,
+    # not override. Assert it so a mismatched config/data pair fails loudly instead of training on the
+    # wrong shape.
+    sample_len = len(train_ds[0]["input_ids"])
+    if sample_len != cfg["max_seq_len"]:
+        raise ValueError(
+            f"config max_seq_len={cfg['max_seq_len']} but packed data has seq_len={sample_len} "
+            f"(from {cfg['packed_data_dir']}). Re-run pretokenize.py or fix the config."
+        )
+
     targs = TrainingArguments(
         output_dir=cfg["output_dir"],
         max_steps=cfg["max_steps"],
@@ -296,10 +326,15 @@ def main():
         model=model,
         args=targs,
         train_dataset=train_ds,
-        callbacks=[FaultInjectionCallback(fault), CommComputeProfilerCallback(warmup=35, active=5)],
+        callbacks=[FaultInjectionCallback(fault)],
         fault=fault,
     )
-    trainer.train()
+    # Handle training resume from a checkpoint
+    resume = args.resume_from
+    if resume == "latest":
+        resume = True            # Trainer picks the newest checkpoint in output_dir
+
+    trainer.train(resume_from_checkpoint=resume)   # None -> fresh start (normal runs)
 
 
 if __name__ == "__main__":
