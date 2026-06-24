@@ -19,15 +19,14 @@ import hashlib
 import os
 import time
 from dataclasses import dataclass
+from datasets import load_from_disk
 
 import torch
 import wandb
 import yaml
-from datasets import load_dataset, IterableDataset, Features, Sequence, Value
 from torch.profiler import profile, ProfilerActivity
 from transformers import (
     AutoModelForCausalLM,
-    AutoTokenizer,
     Trainer,
     TrainerCallback,
     TrainingArguments,
@@ -167,8 +166,7 @@ class CommComputeProfilerCallback(TrainerCallback):
             if t <= 0:
                 continue
             name = evt.key.lower()
-            if any(k in name for k in ("nccl", "allgather", "all_gather",
-                                       "reduce_scatter", "allreduce", "all_reduce")):
+            if "nccldevkernel" in name.lower():
                 comm += t
             else:
                 compute += t
@@ -183,53 +181,26 @@ class CommComputeProfilerCallback(TrainerCallback):
             trace_path = os.path.join(args.output_dir, f"trace_ws{ws}_step{state.global_step}.json")
             self.prof.export_chrome_trace(trace_path)
             # Add the print line validate the structure of the self.prof
-            print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
+            # Comment out this print after the performance tests to save resources.
+            # print(self.prof.key_averages().table(sort_by="self_device_time_total", row_limit=30))
 
-def build_dataset(tokenizer, cfg):
-    # Stream loading dataset
-    ds = load_dataset(
-        "HuggingFaceFW/fineweb-edu",
-        name="sample-10BT",
-        split="train",
-        streaming=True
-    )
-
-    max_seq_len = cfg["max_seq_len"]
-
-    def tokenize_and_pack():
-        # Used to store the remain token between batches
-        buffer = []
-
-        for example in ds:
-            tokens = tokenizer.encode(example["text"])
-            buffer.extend(tokens)
-            # Keep slicing from the buffer
-            while len(buffer) >= max_seq_len:
-                block = buffer[:max_seq_len]
-                buffer = buffer[max_seq_len:]
-                yield {
-                    "input_ids": block,
-                    "labels": block[:]  # The lable is the input block itself
-                }
-        # If the remaining tokens in the buffer is not enough to build a block, throw them away.
-
-    # Use from_generator to create IterableDataset, and keep the original features.
-    packed_ds = IterableDataset.from_generator(
-        tokenize_and_pack,
-        # Optional: set features to clarify data type to avoid Trainer failures
-        features=Features({
-            "input_ids": Sequence(Value("int64"), length=max_seq_len),
-            "labels": Sequence(Value("int64"), length=max_seq_len)
-        })
-    )
-    return packed_ds
+def build_dataset(cfg):
+    # Move from stream loading dataset to pretokenize dataset and load from disk
+    # This is the result from the performance tests, check incident 0003 for details.
+    return load_from_disk(cfg["packed_data_dir"])
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--config", required=True)
     p.add_argument("--fault", default="none", choices=FAULTS)
     p.add_argument("--at-step", type=int, default=50)
+    p.add_argument("--debug-sync", action="store_true",   # diagnostic flag, off by default
+                   help="warn on implicit D2H syncs; DO NOT use during timing runs")
     args = p.parse_args()
+
+    if args.debug_sync:
+        torch.cuda.set_sync_debug_mode("warn")
+
     cfg = yaml.safe_load(open(args.config))
     fault = FaultCfg(kind=args.fault, at_step=args.at_step)
 
@@ -240,7 +211,15 @@ def main():
         wandb.define_metric("fault/active", step_metric="train/global_step")
         wandb.define_metric("mem/peak_gb",  step_metric="train/global_step")
 
-    tokenizer = AutoTokenizer.from_pretrained(cfg["model"])
+    # Our packing concatenates docs into fixed 2048-token blocks with default (arange) position_ids,
+    # so find_packed_sequence_indices() provably returns None every forward — but only after an
+    # .all() D2H sync that stalls the GPU each step (480µs of a 562µs mask build, per with_stack trace)
+    # to re-confirm what our data prep already guarantees. Short-circuit it.
+    # VALID ONLY because we never reset position_ids to mask cross-document attention. If real
+    # intra-block packing is added later, delete this and let the real detection run.
+    import transformers.masking_utils as masking_utils
+    masking_utils.find_packed_sequence_indices = lambda *a, **k: None
+
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
 
     # Un-tie the weight tying: give lm_head an independent weights to avoid FSDP shared parameter conflicts.
@@ -248,7 +227,7 @@ def main():
         model.lm_head.weight = torch.nn.Parameter(model.model.embed_tokens.weight.clone())
         model.config.tie_word_embeddings = False
 
-    train_ds = build_dataset(tokenizer, cfg)
+    train_ds = build_dataset(cfg)
 
     targs = TrainingArguments(
         output_dir=cfg["output_dir"],
@@ -264,6 +243,9 @@ def main():
         remove_unused_columns=False,
         save_steps=cfg["save_steps"],
         report_to="wandb",
+
+        dataloader_num_workers=4,
+        dataloader_prefetch_factor=2,
         # ---- FSDP2 via Accelerate. Configure sharding EXPLICITLY. ----
         fsdp="full_shard auto_wrap",
         fsdp_config={
@@ -277,6 +259,7 @@ def main():
             "activation_checkpointing": True,        # keep on — the experiment batch-4 win
             # "cpu_offload": True,                   # a memory-vs-throughput tradeoff to study
             # removed: use_orig_params (FSDP1 no-op), fsdp_auto_wrap_policy (redundant + wrong key form)
+            "logging_nan_inf_filter": False,
         },
     )
 

@@ -1,0 +1,17 @@
+trace,ws,comm_vol_pct,span_ms,compute_only_ms,comm_hidden_ms,comm_exposed_ms,idle_ms,comm_wall_ms,exposed_pct_of_step,exposed_pct_of_comm,idle_pct_of_step,steps,step_time_ms,bucket_sum_ok
+trace_ws1_step26_debug_baseline.json,1,0.0,490.9,255.8,0.0,0.0,235.1,0.0,0.0,0.0,47.89,5,98.2,True
+trace_ws1_step26_debug_with_fix.json,1,0.0,477.7,255.7,0.0,0.0,222.0,0.0,0.0,0.0,46.47,5,95.5,True
+trace_ws1_step36.json,1,0.0,447.8,33.9,0.0,0.0,413.8,0.0,0.0,0.0,92.42,5,89.6,True
+trace_ws1_step40.json,1,0.0,27790.6,20858.6,0.0,0.0,6932.0,0.0,0.0,0.0,24.94,5,5558.1,True
+trace_ws1_step40_no_print.json,1,0.0,27585.2,20583.3,0.0,0.0,7001.9,0.0,0.0,0.0,25.38,5,5517.0,True
+trace_ws2_step40.json,2,9.91,24378.0,19506.9,2348.9,146.1,2376.1,2495.0,0.6,5.85,9.75,5,4875.6,True
+trace_ws4_step40.json,4,13.15,24380.7,18570.3,3088.5,264.5,2457.4,3353.0,1.08,7.89,10.08,5,4876.1,True
+trace_ws4_step40_nan_off.json,4,12.16,23940.2,18488.0,2797.3,216.3,2438.6,3013.6,0.9,7.18,10.19,5,4788.0,True
+trace_ws8_step40.json,8,25.23,26182.2,14823.7,6994.7,473.5,3890.4,7468.2,1.81,6.34,14.86,5,5236.4,True
+trace_ws8_step40_debug_baseline.json,8,23.06,25937.1,15494.3,6055.2,498.4,3889.2,6553.6,1.92,7.6,14.99,5,5187.4,True
+trace_ws8_step40_debug_with_fix.json,8,19.19,25478.4,16528.7,4776.3,359.3,3814.0,5135.7,1.41,7.0,14.97,5,5095.7,True
+trace_ws8_step40_no_print.json,8,14.85,25685.4,17669.5,3514.3,236.5,4265.1,3750.9,0.92,6.31,16.61,5,5137.1,True
+trace_ws8_step40_no_print_logging_nan_off.json,8,20.31,25675.2,16297.3,5183.3,371.6,3822.9,5554.9,1.45,6.69,14.89,5,5135.0,True
+trace_ws8_step40_no_print_second_time.json,8,19.93,25680.1,16431.0,5028.2,392.3,3828.7,5420.4,1.53,7.24,14.91,5,5136.0,True
+trace_ws8_step40_with_dataloader_fix.json,8,22.47,24055.5,16398.7,6101.6,534.4,1020.9,6636.0,2.22,8.05,4.24,5,4811.1,True
+trace_ws8_step40_without_dataloader_fix.json,8,18.67,26561.0,17476.3,4884.8,340.7,3859.2,5225.5,1.28,6.52,14.53,5,5312.2,True

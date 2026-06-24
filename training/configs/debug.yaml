@@ -1,0 +1,18 @@
+model: HuggingFaceTB/SmolLM3-3B-Base
+output_dir: ./out/debug
+
+max_steps: 5
+per_device_train_batch_size: 2      # global batch = 2 * grad_accum(8) * 8 gpus = 128 sequences
+gradient_accumulation_steps: 8
+max_seq_len: 2048                    # bump to 4096 once activation checkpointing is on (see below)
+
+# Continuation hyperparameters: small LR + short re-warmup (NOT from-scratch values).
+learning_rate: 2.0e-5
+warmup_steps: 2
+weight_decay: 0.1
+max_grad_norm: 1.0
+
+logging_steps: 1
+save_steps: 1000
+
+packed_data_dir: ./data/fineweb_packed_2048

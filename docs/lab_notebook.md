@@ -82,12 +82,21 @@
   1. First real 8-GPU launch crashed at FSDP initialization, due to model weight tying issue, check details in [incident_0001](incidents/incident_0001.md)
   2. First try batch 4 / accum 4 / activation checkpointing: off, the run OOM'd almost immediately — crashing during the first forward/backward, check details in [incident_0002](incidents/incident_0002.md)
 
+### Session 3 — 2026-06-17 - 2026-06-23 - Phase 1 Scaling Performance Tests
+- What I set up: Run Scaling Tests for num_processes 1/2/4/8 on A100 (80GB, SXM4) GPUs with profiler
+- Experiment results: check more details in [scaling_comm_results](scaling_comm_results.md)
+- What does not worked:
+  1. Found ~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003.md)
+  2. comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait. Check more details in [incident_0004](incidents/incident_0004.md)
+
 ---
 
 ## Incidents
 Index of postmortems in `docs/incidents/`:
 - [ ] `0001-FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer` — [incident_0001](incidents/incident_0001.md)
 - [ ] `0002-Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff` — [incident_0002](incidents/incident_0002.md)
+- [ ] `0003-~15% per-step GPU idle: investigations and two fixes` - [incident_0003](incidents/incident_0003.md)
+- [ ] `0004-comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait` - [incident_0004](incidents/incident_0004.md)
 
 ## Plots
 Index of figures in `docs/plots/`:
