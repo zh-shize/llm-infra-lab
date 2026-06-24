@@ -30,6 +30,7 @@ from transformers import (
     Trainer,
     TrainerCallback,
     TrainingArguments,
+    masking_utils as masking_utils,
 )
 
 FAULTS = ["none", "nan_loss", "corrupt_batch", "straggler", "corrupt_ckpt", "kill_rank"]
@@ -217,8 +218,36 @@ def main():
     # to re-confirm what our data prep already guarantees. Short-circuit it.
     # VALID ONLY because we never reset position_ids to mask cross-document attention. If real
     # intra-block packing is added later, delete this and let the real detection run.
-    import transformers.masking_utils as masking_utils
-    masking_utils.find_packed_sequence_indices = lambda *a, **k: None
+    def _patch_skip_packed_sequence_detection():
+        """Skip find_packed_sequence_indices' per-forward .all() D2H sync (incident 0003).
+        VALID ONLY because we pack fixed-length blocks with default arange position_ids, so the
+        real function provably returns None every forward. We assert that equivalence holds before
+        patching, so a transformers change that breaks the assumption fails LOUDLY, not silently."""
+        fn_name = "find_packed_sequence_indices"
+        import transformers
+        if not hasattr(masking_utils, fn_name):
+            raise RuntimeError(
+                f"transformers.masking_utils.{fn_name} not found "
+                f"(transformers {transformers.__version__}). The dataloader-sync patch targets a "
+                f"function that no longer exists — re-verify the mask path before removing this patch."
+            )
+
+        # Correctness guard: confirm the real function returns None for our input shape (arange
+        # position_ids), i.e. our lambda is genuinely equivalent. If transformers changed the
+        # semantics, this raises instead of silently altering attention.
+        import torch
+        probe = torch.arange(8).unsqueeze(0)            # [[0,1,...,7]] — our packing's position_ids
+        real_result = masking_utils.find_packed_sequence_indices(probe)
+        if real_result is not None:
+            raise RuntimeError(
+                f"{fn_name} returned {type(real_result).__name__}, expected None for arange "
+                f"position_ids (transformers {transformers.__version__}). The packed-mask semantics "
+                f"changed — patching to None would now alter attention. Re-verify before patching."
+            )
+
+        masking_utils.find_packed_sequence_indices = lambda *a, **k: None
+
+    _patch_skip_packed_sequence_detection()
 
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], torch_dtype=torch.bfloat16)
 
@@ -246,6 +275,7 @@ def main():
 
         dataloader_num_workers=4,
         dataloader_prefetch_factor=2,
+        logging_nan_inf_filter=False,
         # ---- FSDP2 via Accelerate. Configure sharding EXPLICITLY. ----
         fsdp="full_shard auto_wrap",
         fsdp_config={
@@ -259,7 +289,6 @@ def main():
             "activation_checkpointing": True,        # keep on — the experiment batch-4 win
             # "cpu_offload": True,                   # a memory-vs-throughput tradeoff to study
             # removed: use_orig_params (FSDP1 no-op), fsdp_auto_wrap_policy (redundant + wrong key form)
-            "logging_nan_inf_filter": False,
         },
     )
 

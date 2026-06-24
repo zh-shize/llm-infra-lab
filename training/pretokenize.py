@@ -59,6 +59,5 @@ def main():
     print(f"wrote {len(ds)} packed blocks of {seq} tokens to {args.out}")
     print(f"approx tokens: {len(ds) * seq:,}")
 
-
 if __name__ == "__main__":
     main()
