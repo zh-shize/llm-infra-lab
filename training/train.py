@@ -59,9 +59,6 @@ class FaultInjectionCallback(TrainerCallback):
 
     def on_step_begin(self, args, state, control, **kwargs):
         active = int(state.global_step >= self.fault.at_step and self.fault.kind != "none")
-        # Fault marker -> wandb. Shaded bands in the A/B overlay come from this.
-        if state.is_world_process_zero:
-            wandb.log({"fault/active": active, "train/global_step": state.global_step})   # no explicit step — rides the Trainer's step axis
 
         if not active:
             return
@@ -90,10 +87,15 @@ class FaultInjectionCallback(TrainerCallback):
 
     # on_step_end — global_step has ALREADY incremented; use step-1 to match the step that just ran
     def on_step_end(self, args, state, control, **kwargs):
+        # log BOTH markers here, post-increment, to match HF's loss x-axis (validated by the probe)
+        active = int((state.global_step - 1) >= self.fault.at_step and self.fault.kind != "none")
         if torch.cuda.is_available():
             peak_gb = torch.cuda.max_memory_allocated() / 1e9
             if state.is_world_process_zero:
-                wandb.log({"mem/peak_gb": peak_gb, "train/global_step": state.global_step - 1})
+                # Fault marker -> wandb. Shaded bands in the A/B overlay come from this.
+                wandb.log({"fault/active": active,
+                           "mem/peak_gb": peak_gb,
+                           "train/global_step": state.global_step})
             torch.cuda.reset_peak_memory_stats()   # so each step's peak is that step, not cumulative
 
 
