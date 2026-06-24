@@ -93,7 +93,10 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   - CPU offload (on/off): OFF
 - **Command:**: `accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
 - **Stack versions:** PyTorch: 2.12.0+cu130 | CUDA: 13.0 | NCCL: (2, 29, 9) | transformers 5.11.0 | accelerate 1.13.0
-- **Metrics:** tokens/sec ~45.2k · MFU 35.4% · peak mem/GPU: ~29.8GB · step time (instantaneous): 5.80s · step time (effective): 6.33s
+- **Metrics:**
+  - 1st run (batch 2 accum 8, no checkpoint, `zh-shize-engineer/llm-infra-lab/3stshlwz`): ~41,610 tokens/sec · MFU 32.6% · peak mem/GPU: ~38GB · step time (instantaneous): 6.30s · step time (effective): 6.897s
+  - 2nd run (batch 4, accum 4, no checkpoint): OOM
+  - 3rd run (batch 4, accum 4, checkpoint, `zh-shize-engineer/llm-infra-lab/v2tzsayx`) ~45,275 tokens/sec  · MFU 35.5% · peak mem/GPU: ~29.8GB · step time (instantaneous): 5.79s · step time (effective): 6.33s
 - **Observations:**
   1. Previous run with batch 2 accum 8, training run stables and successed 1000 steps. Peak memory around 38GB, tight in 40GB GPU.
   2. This run with batch 4 accum 4, but activation checkpointing ON, training run stables and successed 1000 steps. Peak memory around 29.8GB, comfortable in 40GB GPU.
@@ -147,6 +150,44 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   * 8xA100(40GB, SXM4) rate at $15.92/hour. Total run time: 1.31 hours. Total = $20.86
   * 1xA100(40GB, SXM4) rate at $1.99/hour. Total run time: 4.61 hours. Total = $9.17
   * Total experiment cost: $167.85 + $20.86 + $9.17 = $197.88
+
+### RUN-005
+- **Date:** 2026-06-17
+- **Goal:** Run Memory/Thoughput Performance Test
+- **Instance:** 8xA100(80GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - max_steps: 100
+  - TP: OFF
+  - global batch: 128
+    - First run: per_device_train_batch_size: 4 / gradient_accumulation_steps: 4 / activation checkpointing OFF
+    - Second run: per_device_train_batch_size: 8 / gradient_accumulation_steps: 2 / activation checkpointing OFF (OOM)
+    - Third run: per_device_train_batch_size: 16 / gradient_accumulation_steps: 1 / activation checkpointing OFF (Will OOM)
+    - 4th run: per_device_train_batch_size: 4 / gradient_accumulation_steps: 4 / activation checkpointing ON
+    - 5th run: per_device_train_batch_size: 8 / gradient_accumulation_steps: 2 / activation checkpointing ON
+    - 6th run: per_device_train_batch_size: 16 / gradient_accumulation_steps: 1 / activation checkpointing ON
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): OFF and ON (check above)
+  - CPU offload (on/off): OFF
+  - torch Profiler: OFF
+- **Command:**:
+  - `accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log` (For all runs)
+- **Stack versions:** PyTorch: 2.12.1+cu130 | CUDA: 13.0 | NCCL: (2, 29, 7) | transformers 5.12.1 | accelerate 1.14.0
+- **Metrics:**
+  - First run (`zh-shize-engineer/llm-infra-lab/ixbg7m0j`): tokens/sec 54,500 tok/sec · MFU 42.7% · peak mem/GPU ~63.65GB · step time 4.81s/it
+  - 4th run (`zh-shize-engineer/llm-infra-lab/15f2skkh`): tokens/sec 45,670 tok/sec · MFU 35.8% · peak mem/GPU ~29.8GB · step time 5.74s/it
+  - 5th run (`zh-shize-engineer/llm-infra-lab/y926vxvl`): tokens/sec 48,907 tok/sec · MFU 38.3% · peak mem/GPU ~47.38GB · step time 5.36s/it
+  - 6th run (`zh-shize-engineer/llm-infra-lab/ugtb8ukf`): tokens/sec 49,555 tok/sec · MFU 38.8% · peak mem/GPU ~75.85GB · step time 5.29s/it
+- **Observations:**
+  - Check [memory_throughput_results.md](../docs/memory_throughput_results.md)
+- **Incidents spawned:**
+  - For `--num_processes 1` run, GPU OOM at bacth 4, accum 4 and activation OFF. So lower the batch to 2, accum 4 and activation ON for the scaling tests.
+- Cost:
+  * 8xA100(80GB SXM4) rate at $22.32/hour. Total runtime:  1 hour.
+  * Total cost: $22.32/hour / 1 hour = $22.32
 
 ---
 
