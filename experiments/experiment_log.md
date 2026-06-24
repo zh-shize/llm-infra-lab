@@ -6,8 +6,8 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 ## Cost ledger
 | Burst | Phase | Provider / instance | Spot? | Wall-clock | $ |
 |-------|-------|---------------------|-------|-----------|---|
-| 1 | 1 | Lambda Labs/8xA100(40GB SXM4) | No | 5.12 hour | $81.57 |
-| 2 | 2 | | | | |
+| 1 | 1 | Lambda Labs/8xA100(40GB SXM4) | No | 5.12 hours | $81.57 |
+| 2 | 1 | Lambda Labs/8xA100(80GB SXM4), 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 13.44 hours | $197.88 |
 | 3 | 3 | | | | |
 | | | | | **Total** | |
 
@@ -21,7 +21,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - **Config:** model · world size · TP · global batch · seq len · precision (bf16) · sharding (`reshard_after_forward=?`) · activation checkpointing (on/off) · CPU offload (on/off) · optimizer
 - **Command:** `torchrun ... train_fsdp2.py ...`
 - **Stack versions:** PyTorch · CUDA · NCCL
-- **Metrics:** tokens/sec · MFU % · peak mem/GPU · step time · comm % · compute %
+- **Metrics:** tokens/sec · MFU % · peak mem/GPU · step time · compute-only % · comm hidden % comm EXPOSED % · idel %
 - **Observations:** what happened, anything surprising
 - **Incidents spawned:** `#NNNN`, ...
 
@@ -103,6 +103,50 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime: 106 min (6341s)
   * Total cost: %15.92 / 60 * 106 = $28.13
   * Note: The RUN-002 and RUN-003 map to the Burst 1 Phase 1 row in the [Cost ledger](#cost-ledger). The total $81.57 = RUN-002 cost ($30.51) + RUN-003 cost ($28.13) + Time for Setup/Issue Fix/Data Sync at Termination ($22.93)
+
+### RUN-004
+- **Date:** 2026-06-17 - 2026-06-23
+- **Goal:** Run Scaling Tests for num_processes 1/2/4/8 GPUs
+- **Instance:** 8xA100(80GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - max_steps: 100
+  - TP: OFF
+  - global batch: 128 (per_device_train_batch_size: 2 / gradient_accumulation_steps: 8)
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): OFF
+  - CPU offload (on/off): OFF
+  - torch Profiler: ON
+- **Command:**: 
+  - `CUDA_VISIBLE_DEVICES=0 accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `CUDA_VISIBLE_DEVICES=0,1 accelerate launch --num_processes 2 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch --num_processes 4 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - `accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+- **Stack versions:** PyTorch: 2.12.1+cu130 | CUDA: 13.0 | NCCL: (2, 29, 7) | transformers 5.12.1 | accelerate 1.14.0
+- **Metrics:**
+  - ws1 run (`zh-shize-engineer/llm-infra-lab/3twol7w2`): tokens/sec ~5894 tokens/sec· MFU 36.95% · peak mem/GPU ~73GB· step time 5.56s · compute-only 75.1% · comm hidden 0% comm EXPOSED 0% · idel 24.9%
+  - ws2 run (`zh-shize-engineer/llm-infra-lab/fm8dqqyn`): tokens/sec ~13540 tokens/sec · MFU 42.4% · peak mem/GPU ~53GB· step time 4.84s · compute-only 80.0% · comm hidden 9.6% comm EXPOSED 0.6% · idel 9.7%
+  - ws4 run (`zh-shize-engineer/llm-infra-lab/p8jxi1z9`): tokens/sec ~26587 tokens/sec · MFU 41.7% · peak mem/GPU ~42.94GB· step time 4.93s · compute-only 76.2% · comm hidden 12.7% comm EXPOSED 1.1% · idel 10.1%
+  - ws8 run (`zh-shize-engineer/llm-infra-lab/rkfr6ql3`): tokens/sec ~49275 tokens/sec · MFU 38.6% · peak mem/GPU ~37.94GB · step time 5.32s · compute-only 68.8% · comm hidden 13.7% comm EXPOSED 0.9% · idel 16.6%
+  Clean rerun after incident_0004 fix + profiler off:
+  - ws1 run (`zh-shize-engineer/llm-infra-lab/e14t6us8`): 6,171 tokens/sec · MFU 38.7% · peak mem/GPU ~73GB · step time 5.310s
+  - ws2 run (`zh-shize-engineer/llm-infra-lab/31b67qwf`): 14,596 tokens/sec · MFU 45.8% · peak mem/GPU ~53GB · step time 4.490s
+  - ws4 run (`zh-shize-engineer/llm-infra-lab/1elf5qy9`): 29,388 tokens/sec · MFU 46.1% · peak mem/GPU ~42.94GB · step time 4.460s
+  - ws8 run (`zh-shize-engineer/llm-infra-lab/rjfhzleb`): 58,645 tokens/sec · MFU 46% · peak mem/GPU ~37.94GB · step time 4.470s
+- **Observations:**
+  1. Running `analyze_trace.py` against trace file, seeing ~765 ms/step idel time, GPU is neighter compute or comm. -> Lead to `incident_0003.md`
+  2. The six ws8 run with same config give different comm vol% spanning **14.85% → 25.23%** — a ~1.7× swing on runs that move the exact same bytes -> Lead to `incident_0004.md`
+- **Incidents spawned:**
+  - incident_0003: ~15% per-step GPU idle: investigations and two fixes
+  - incident_0004: comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait
+- Cost:
+  * 8xA100(80GB SXM4) rate at $22.32/hour. Total runtime: 7.52 hours. Total = $167.85
+  * 8xA100(40GB, SXM4) rate at $15.92/hour. Total run time: 1.31 hours. Total = $20.86
+  * 1xA100(40GB, SXM4) rate at $1.99/hour. Total run time: 4.61 hours. Total = $9.17
+  * Total experiment cost: $167.85 + $20.86 + $9.17 = $197.88
 
 ---
 
