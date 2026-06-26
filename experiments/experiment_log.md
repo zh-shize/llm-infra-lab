@@ -7,8 +7,8 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 | Burst | Phase | Provider / instance | Spot? | Wall-clock | $ |
 |-------|-------|---------------------|-------|-----------|---|
 | 1 | 1 | Lambda Labs/8xA100(40GB SXM4) | No | 5.12 hours | $81.57 |
-| 2 | 2 | Lambda Labs/8xA100(80GB SXM4), 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 13.44 hours | $197.88 |
-| 2 | 2 | Lambda Labs/8xA100(40GB SXM4) | No | 1.63 hour | $25.99 |
+| 2 | 2 | Lambda Labs/8xA100(80GB SXM4), 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 15.07 hours | $223.87 |
+| | | | | | |
 | | | | | **Total** | |
 
 ---

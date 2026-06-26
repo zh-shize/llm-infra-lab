@@ -84,7 +84,7 @@
 
 ### Session 3 — 2026-06-17 - 2026-06-23 - Phase 2 Scaling Performance Tests + Memory and Throughput Tests
 - What I set up: Run Scaling Tests for num_processes 1/2/4/8 on A100 (80GB, SXM4) GPUs with profiler
-- Experiment results: check more details in [scaling_comm_results](./scaling_comm_results.md) and [memory_throughtpu_results](./memory_throughput_results.md)
+- Experiment results: check more details in [scaling_comm_results](./scaling_comm_results.md) and [memory_throughput_results](./memory_throughput_results.md)
 - What does not worked:
   1. Found ~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003.md)
   2. comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait. Check more details in [incident_0004](incidents/incident_0004.md)
