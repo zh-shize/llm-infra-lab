@@ -308,6 +308,11 @@ def main():
         dataloader_num_workers=4,
         dataloader_prefetch_factor=2,
         logging_nan_inf_filter=False,
+
+        # This fix the runt batch issue, which could lead to memory dip and grad_norm spike
+        # Check docs/known_artifacts.md#Step-79 grad_norm spike + memory dip — the unaligned-dataset runt batch for details
+        dataloader_drop_last=False,
+
         # ---- FSDP2 via Accelerate. Configure sharding EXPLICITLY. ----
         fsdp="full_shard auto_wrap",
         fsdp_config={

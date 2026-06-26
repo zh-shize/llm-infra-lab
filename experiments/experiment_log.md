@@ -7,8 +7,8 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 | Burst | Phase | Provider / instance | Spot? | Wall-clock | $ |
 |-------|-------|---------------------|-------|-----------|---|
 | 1 | 1 | Lambda Labs/8xA100(40GB SXM4) | No | 5.12 hours | $81.57 |
-| 2 | 1 | Lambda Labs/8xA100(80GB SXM4), 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 13.44 hours | $197.88 |
-| 3 | 3 | | | | |
+| 2 | 2 | Lambda Labs/8xA100(80GB SXM4), 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 15.07 hours | $223.87 |
+| | | | | | |
 | | | | | **Total** | |
 
 ---
@@ -188,6 +188,50 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - Cost:
   * 8xA100(80GB SXM4) rate at $22.32/hour. Total runtime:  1 hour.
   * Total cost: $22.32/hour * 1 hour = $22.32
+
+### RUN-006
+- **Date:** 2026-06-24
+- **Goal:** Fault injection experiments: trigger `nan_loss`, `straggler`, `kill_rank` & recovery, and `corrupt_batch` faults to record the fault signatures.
+- **Instance:** 8xA100(40GB SXM4)
+- **Config:**
+  - model: HuggingFaceTB/SmolLM3-3B-Base
+  - world size: 8
+  - max_steps: 100
+  - TP: OFF
+  - global batch: 128 (batch 4, accum 4)
+  - seq len: 2048
+  - precision: bf16
+  - sharding (`reshard_after_forward=True`): True
+  - activation checkpointing (on/off): On
+  - CPU offload (on/off): OFF
+  - torch Profiler: OFF
+- **Command:**:
+  - `export TORCH_NCCL_BLOCKING_WAIT=1`
+  - dry_run: `WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/fault.yaml --fault nan_loss --at-step 10 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - baseline: `accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault none 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - nan_loss: `accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault nan_loss --at-step 50 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - straggler: `accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault straggler --at-step 50 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - Change `save_steps` back to 40
+  - kill_rank: `accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault kill_rank --at-step 50 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - recovery: `accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault none --resume-from latest 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+  - corrupt_batch: `accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault corrupt_batch --at-step 50 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+    - rerun: `CUDA_LAUNCH_BLOCKING=1 accelerate launch --num_processes 8 training/train.py --config training/configs/fault.yaml --fault corrupt_batch --at-step 50 2>&1 | tee out/run_$(date +%Y%m%d_%H%M%S).log`
+- **Stack versions:** PyTorch: 2.12.1+cu130 | CUDA: 13.0 | NCCL: (2, 29, 7) | transformers 5.12.1 | accelerate 1.14.0
+- **Metrics:**
+  - Baseline: (`zh-shize-engineer/llm-infra-lab/zztwoxkd`): tokens/sec 52,429 tok/sec · MFU 41.1% · peak mem/GPU ~29.8GB · step time 5.00s/it
+  - nan_loss : (`zh-shize-engineer/llm-infra-lab/7j9kqpu0`): tokens/sec 53,066 tok/sec · MFU 41.6% · peak mem/GPU ~29.8GB · step time 4.94s/it
+  - straggler: (`zh-shize-engineer/llm-infra-lab/04053i9g`): tokens/sec 36,009 tok/sec · MFU 28.2% · peak mem/GPU ~29.8GB · step time 7.28s/it
+  - kill_rank (before step 50): (`zh-shize-engineer/llm-infra-lab/sda98noy`): tokens/sec 52,116 tok/sec · MFU 40.8% · peak mem/GPU ~29.8GB · step time 5.030s/it
+  - recovery: (`zh-shize-engineer/llm-infra-lab/q51dkylo`): tokens/sec 52,429 tok/sec · MFU 41.1% · peak mem/GPU ~29.8GB · step time 5.000s/it (Match with Baseline run)
+  - corrupt_batch (before step 50): (`zh-shize-engineer/llm-infra-lab/s88twk41`): tokens/sec 52,220 tok/sec · MFU 40.9% · peak mem/GPU ~29.8GB · step time 5.020s/it
+  - corrupt_batch_rerun_debug with `CUDA_LAUNCH_BLOCKING=1`: (`zh-shize-engineer/llm-infra-lab/wicv22jq`): tokens/sec 37,937 tok/sec · MFU 29.7% · peak mem/GPU ~29.8GB · step time 6.91s/it (This is DEBUG mode, no overlap between CPU and GPU)
+- **Observations:**
+  - Check [memory_throughput_results.md](../docs/memory_throughput_results.md)
+- **Incidents spawned:**
+  - None
+- Cost:
+  * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime:  1.63 hour.
+  * Total cost: $15.92/hour * 1.63 hour = $25.99
 
 ---
 
