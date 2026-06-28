@@ -1,0 +1,222 @@
+"""Unit tests for inference/predict_kv_cache.py.
+
+The anchor test is `test_smollm3_kv_bytes_per_token_is_72_kib`: if that number
+ever drifts from 73,728, every downstream prediction is wrong, so it is pinned
+hard. The rest guard the GQA trap, head_dim derivation, dtype scaling, the
+budget arithmetic, paged fragmentation, and which constraint binds.
+"""
+
+import math
+import sys
+from pathlib import Path
+
+import pytest
+
+from inference import predict_kv_cache as pkc
+
+
+# Minimal mirror of the real HuggingFaceTB/SmolLM3-3B config.json. Note the
+# deliberate absence of "head_dim" -- the real config omits it.
+SMOLLM3_CONFIG = {
+    "num_hidden_layers": 36,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 4,
+    "hidden_size": 2048,
+    "intermediate_size": 11008,
+    "vocab_size": 128256,
+    # The stock checkpoint ties embeddings (verified against config.json). The
+    # untied ~3.34B figure was a training-phase intervention to fix an init
+    # failure on -Base, NOT a property of either released model.
+    "tie_word_embeddings": True,
+}
+
+
+# ---------------------------------------------------------------------------
+# KV bytes per token -- the anchor
+# ---------------------------------------------------------------------------
+def test_smollm3_kv_bytes_per_token_is_72_kib():
+    arch = pkc.ModelArch.smollm3_3b()
+    # 2 (K,V) * 36 layers * 4 kv_heads * 128 head_dim * 2 bytes(bf16)
+    assert pkc.kv_bytes_per_token(arch, dtype_bytes=2) == 73_728
+    assert 73_728 == 72 * pkc.KIB  # exactly 72 KiB
+
+
+def test_gqa_trap_is_exactly_group_size():
+    arch = pkc.ModelArch.smollm3_3b()
+    correct = pkc.kv_bytes_per_token(arch, dtype_bytes=2)
+    trap = pkc.kv_bytes_per_token(arch, dtype_bytes=2, use_query_heads=True)
+    assert trap == 294_912  # 2*36*16*128*2
+    assert trap / correct == arch.gqa_group_size == 4.0
+
+
+def test_kv_dtype_scales_linearly():
+    arch = pkc.ModelArch.smollm3_3b()
+    bf16 = pkc.kv_bytes_per_token(arch, dtype_bytes=2)
+    fp8 = pkc.kv_bytes_per_token(arch, dtype_bytes=1)
+    assert fp8 * 2 == bf16
+
+
+# ---------------------------------------------------------------------------
+# Config loading / head_dim derivation
+# ---------------------------------------------------------------------------
+def test_from_hf_config_matches_builtin():
+    arch = pkc.ModelArch.from_hf_config(SMOLLM3_CONFIG)
+    assert arch == pkc.ModelArch.smollm3_3b()
+    assert pkc.kv_bytes_per_token(arch, 2) == 73_728
+
+
+def test_head_dim_derived_when_absent():
+    arch = pkc.ModelArch.from_hf_config(SMOLLM3_CONFIG)
+    assert arch.head_dim == 2048 // 16 == 128
+
+
+def test_explicit_head_dim_is_respected():
+    cfg = dict(SMOLLM3_CONFIG, head_dim=80)  # decoupled from hidden/heads
+    arch = pkc.ModelArch.from_hf_config(cfg)
+    assert arch.head_dim == 80
+
+
+def test_missing_kv_heads_falls_back_to_mha():
+    cfg = {k: v for k, v in SMOLLM3_CONFIG.items() if k != "num_key_value_heads"}
+    arch = pkc.ModelArch.from_hf_config(cfg)
+    assert arch.num_kv_heads == arch.num_attention_heads == 16
+
+
+# ---------------------------------------------------------------------------
+# Param/weight estimate -- loose regression guard only
+# ---------------------------------------------------------------------------
+def test_param_estimate_tied_is_about_3_08b():
+    # Preset now ties embeddings (matches the stock config.json): ~3.08B.
+    arch = pkc.ModelArch.smollm3_3b()
+    assert arch.tie_word_embeddings is True
+    params = pkc.estimate_param_count(arch)
+    assert 3.05e9 < params < 3.10e9  # tied; was ~3.34B only when untied
+
+
+def test_tying_embeddings_drops_one_vocab_matrix():
+    # Build both cases explicitly so this holds regardless of the preset default.
+    tied = pkc.ModelArch.from_hf_config(dict(SMOLLM3_CONFIG, tie_word_embeddings=True))
+    untied = pkc.ModelArch.from_hf_config(dict(SMOLLM3_CONFIG, tie_word_embeddings=False))
+    diff = pkc.estimate_param_count(untied) - pkc.estimate_param_count(tied)
+    assert diff == tied.vocab_size * tied.hidden_size
+
+
+# ---------------------------------------------------------------------------
+# Budget arithmetic
+# ---------------------------------------------------------------------------
+def test_kv_budget_subtracts_weights_and_overhead():
+    budget = pkc.GpuBudget(
+        gpu_memory_total_bytes=80 * pkc.GIB,
+        gpu_memory_utilization=0.9,
+        weight_bytes=6 * pkc.GIB,
+        non_kv_overhead_bytes=2 * pkc.GIB,
+    )
+    assert budget.allowed_bytes == int(80 * pkc.GIB * 0.9)
+    assert budget.kv_budget_bytes == int(80 * pkc.GIB * 0.9) - 8 * pkc.GIB
+
+
+# ---------------------------------------------------------------------------
+# Capacity & blocks
+# ---------------------------------------------------------------------------
+def _budget(kv_gib: float) -> pkc.GpuBudget:
+    """A budget whose KV portion is exactly kv_gib GiB (weights=overhead=0)."""
+    return pkc.GpuBudget(
+        gpu_memory_total_bytes=int(kv_gib * pkc.GIB),
+        gpu_memory_utilization=1.0,
+        weight_bytes=0,
+        non_kv_overhead_bytes=0,
+    )
+
+
+def test_num_blocks_and_cacheable_tokens():
+    arch = pkc.ModelArch.smollm3_3b()
+    bs = 16
+    p = pkc.predict_cliff(arch, _budget(60), bs, prompt_len=2048, output_len=0,
+                          max_num_seqs=100_000)
+    bytes_per_block = 73_728 * bs
+    expected_blocks = (60 * pkc.GIB) // bytes_per_block
+    assert p.num_kv_blocks == expected_blocks
+    assert p.cacheable_tokens == expected_blocks * bs
+
+
+def test_tokens_per_gib_constant():
+    # ~14,563 tokens/GiB regardless of block_size, since bytes/token is fixed.
+    assert math.isclose(pkc.GIB / 73_728, 14_563.5, rel_tol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# Fragmentation (the block_size story)
+# ---------------------------------------------------------------------------
+def test_aligned_workload_wastes_nothing():
+    arch = pkc.ModelArch.smollm3_3b()
+    for bs in (16, 32, 64):
+        p = pkc.predict_cliff(arch, _budget(60), bs, prompt_len=2048, output_len=0,
+                              max_num_seqs=100_000)
+        assert p.waste_tokens_per_seq == 0  # 2048 divisible by all
+
+
+def test_larger_block_wastes_more_for_unaligned_workload():
+    arch = pkc.ModelArch.smollm3_3b()
+    # 2050 tokens is not a multiple of any block size -> rounding waste grows.
+    footprints = []
+    for bs in (16, 32, 64):
+        p = pkc.predict_cliff(arch, _budget(60), bs, prompt_len=2050, output_len=0,
+                              max_num_seqs=100_000)
+        footprints.append(p.footprint_tokens_per_seq)
+        assert p.footprint_tokens_per_seq >= 2050
+    # non-decreasing footprint => fragmentation tax rises with block_size
+    assert footprints == sorted(footprints)
+    assert footprints[2] > footprints[0]
+
+
+def test_paged_concurrency_never_exceeds_naive():
+    arch = pkc.ModelArch.smollm3_3b()
+    p = pkc.predict_cliff(arch, _budget(60), block_size=64, prompt_len=2050,
+                          output_len=0, max_num_seqs=100_000)
+    assert p.max_seqs_memory_paged <= p.max_seqs_memory_naive
+
+
+# ---------------------------------------------------------------------------
+# Binding constraint -- the I-1 vs I-2 verdict
+# ---------------------------------------------------------------------------
+def test_memory_binds_for_long_sequences():
+    arch = pkc.ModelArch.smollm3_3b()
+    p = pkc.predict_cliff(arch, _budget(60), block_size=16, prompt_len=2048,
+                          output_len=256, max_num_seqs=100_000)
+    assert p.binding_constraint == "kv_cache_memory"
+    assert p.predicted_cliff_concurrency == p.max_seqs_memory_paged
+
+
+def test_max_num_seqs_binds_for_short_sequences():
+    arch = pkc.ModelArch.smollm3_3b()
+    # 128+128 tokens with a low max_num_seqs: scheduling caps before memory.
+    p = pkc.predict_cliff(arch, _budget(60), block_size=16, prompt_len=128,
+                          output_len=128, max_num_seqs=256)
+    assert p.binding_constraint == "max_num_seqs"
+    assert p.predicted_cliff_concurrency == 256
+    assert p.max_seqs_memory_paged > 256  # memory could hold far more
+
+
+def test_cliff_is_min_of_the_two_limits():
+    arch = pkc.ModelArch.smollm3_3b()
+    p = pkc.predict_cliff(arch, _budget(60), block_size=16, prompt_len=512,
+                          output_len=128, max_num_seqs=1000)
+    assert p.predicted_cliff_concurrency == min(p.max_seqs_memory_paged,
+                                                p.max_num_seqs_limit)
+
+
+def test_zero_budget_yields_zero_capacity():
+    arch = pkc.ModelArch.smollm3_3b()
+    # weights+overhead exceed the allowance -> no KV cache, no concurrency.
+    budget = pkc.GpuBudget(gpu_memory_total_bytes=8 * pkc.GIB,
+                           gpu_memory_utilization=0.9,
+                           weight_bytes=7 * pkc.GIB,
+                           non_kv_overhead_bytes=4 * pkc.GIB)
+    assert budget.kv_budget_bytes < 0
+    p = pkc.predict_cliff(arch, budget, 16, 128, 128, max_num_seqs=256)
+    assert p.num_kv_blocks == 0
+    assert p.predicted_cliff_concurrency == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
