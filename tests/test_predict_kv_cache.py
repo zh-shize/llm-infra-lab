@@ -12,9 +12,6 @@ from pathlib import Path
 
 import pytest
 
-# Import the module under test without assuming the project's pytest config.
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference"))
-
 from inference import predict_kv_cache as pkc
 
 
