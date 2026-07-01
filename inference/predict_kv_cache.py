@@ -495,8 +495,8 @@ def main() -> None:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=str, default=None,
                     help="path to a HF config.json (default: built-in SmolLM3-3B)")
-    ap.add_argument("--gpu-memory-gib", type=float, default=80.0,
-                    help="total device memory in GiB (A100-80GB = 80)")
+    ap.add_argument("--gpu-memory-gib", type=float, default=40.0,
+                    help="total device memory in GiB (A100-40GB = 40)")
     ap.add_argument("--util", type=float, default=0.9, help="gpu_memory_utilization")
     ap.add_argument("--weight-gib", type=float, default=None,
                     help="measured weight size from vLLM startup log (overrides estimate)")
