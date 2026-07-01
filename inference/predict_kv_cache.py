@@ -1,28 +1,34 @@
 """Analytical KV-cache and throughput-cliff predictor for vLLM serving.
 
-This is the *predict* half of the I-1 (KV-cache throughput cliff) experiment. Run it BEFORE renting
-the node to predict two things from nothing but the model config and a memory budget:
+This is the *predict* half of the I-1 (KV-cache throughput cliff) experiment.
+You run it BEFORE renting the node to predict two things from nothing but the
+model config and a memory budget:
 
-  1. KV-cache bytes per token, and from that the number of KV blocks vLLM will report at startup  
-     (validation gate #1: predicted #blocks vs the engine's "# GPU blocks: N" log line).
+  1. KV-cache bytes per token, and from that the number of KV blocks vLLM will
+     report at startup  (validation gate #1: predicted #blocks vs the engine's
+     "# GPU blocks: N" log line).
   2. The concurrency at which the cache saturates and vLLM begins preempting
-     (validation gate #2: predicted cliff vs where `vllm:num_preemptions` climb and throughput collapses).
+     (validation gate #2: predicted cliff vs where `vllm:num_preemptions` climbs
+     and throughput collapses).
 
-Everything here is closed-form arithmetic over the config. No torch, no CUDA, no network -- it runs anywhere,
-which is the point: predict locally for free, then validate the two gates on one metered GPU.
+Everything here is closed-form arithmetic over the config. No torch, no CUDA,
+no network -- it runs anywhere, which is the point: predict locally for free,
+then validate the two gates on one metered GPU.
 
 ----------------------------------------------------------------------------
 The one formula that matters
 ----------------------------------------------------------------------------
 KV bytes per token = 2 (K and V) * layers * KV_heads * head_dim * dtype_bytes
 
-The trap this tool exists to make un-missable: the cache scales with the *KV* heads, not the *query* heads.
-Under GQA those differ. For SmolLM3-3B the ratio is 16/4 = 4, so using query heads overestimates the cache
-4x and would predict the cliff at a quarter of the concurrency where it actually lands.
+The trap this tool exists to make un-missable: the cache scales with the
+*KV* heads, not the *query* heads. Under GQA those differ. For SmolLM3-3B the
+ratio is 16/4 = 4, so using query heads overestimates the cache 4x and would
+predict the cliff at a quarter of the concurrency where it actually lands.
 
-Units: GiB = 1024**3 bytes, KiB = 1024 bytes, used consistently. vLLM applies `gpu_memory_utilization` to
-the *total device memory the driver reports*, so an "80GB" A100 is 80 GiB here. Reconcile any leftover
-discrepancy with gate #1 -- that reconciliation IS the rigor, not a nuisance.
+Units: GiB = 1024**3 bytes, KiB = 1024 bytes, used consistently. vLLM applies
+`gpu_memory_utilization` to the *total device memory the driver reports*, so an
+"80GB" A100 is 80 GiB here. Reconcile any leftover discrepancy with gate #1 --
+that reconciliation IS the rigor, not a nuisance.
 """
 
 from __future__ import annotations
@@ -355,13 +361,142 @@ def render_report(
     return "\n".join(lines)
 
 
+# ===========================================================================
+# Roofline (Method C) -- predict compute-bound vs memory-bandwidth-bound
+# ===========================================================================
+# A separate concern from KV capacity: given the GPU's peak compute and peak
+# memory bandwidth, which one bounds each inference phase? This is the *predict*
+# half of the roofline classification -- compute the arithmetic intensity (FLOPs
+# per byte moved) of prefill and decode analytically, compare to the GPU's ridge
+# point, and predict the regime BEFORE measuring it with DCGM PROF metrics.
+#
+# The model (deliberately simplified, GEMM-dominated; stated as such):
+#   FLOPs  ~ 2 * N_params * tokens          (2 flop/param/token, forward pass)
+#   Bytes  ~ N_params * dtype_bytes         (read all weights once per step)
+#          + live_tokens * kv_bytes_per_tok (read the KV cache to attend)
+#   AI = FLOPs / Bytes ;  AI > ridge -> compute-bound ; AI < ridge -> bw-bound
+#
+# Prefill processes many tokens per step, so weights amortize and AI is high
+# (compute-bound). Decode processes one token per sequence per step, so AI ~
+# batch size in the weight-bound limit, and the KV-read term caps it further --
+# decode is bandwidth-bound until the batch is very large (often never, for long
+# contexts). That asymmetry is the prefill-compute / decode-bandwidth story.
+
+
+@dataclass
+class GpuRoofline:
+    """Peak compute and bandwidth define the ridge point (FLOP per byte).
+
+    Defaults are the A100-SXM4-40GB: 312 TFLOP/s bf16 tensor core, 1.555 TB/s
+    HBM2. The ridge is ~201 FLOP/byte -- below it you are bandwidth-bound, above
+    it compute-bound. (Use the *dense* peak, not the 2x sparsity number, unless
+    the workload actually uses structured sparsity -- it doesn't here.)
+    """
+
+    peak_flops: float = 312e12          # bf16 tensor-core, dense
+    peak_bandwidth_bytes_s: float = 1.555e12  # HBM2, 40GB SXM
+
+    @property
+    def ridge_point(self) -> float:
+        return self.peak_flops / self.peak_bandwidth_bytes_s
+
+
+def _classify(ai: float, ridge: float) -> str:
+    return "COMPUTE-bound" if ai >= ridge else "bandwidth-bound"
+
+
+def decode_intensity(arch: ModelArch, n_params: int, batch: int,
+                     context_len: int, kv_bytes_per_tok: int,
+                     weight_dtype_bytes: int = 2) -> float:
+    """Arithmetic intensity of one decode step (batch sequences, 1 new token each).
+
+    FLOPs ~ 2*N*batch ; Bytes ~ N*w_bytes (weights) + batch*context*kv (KV read).
+    In the weight-bound limit AI ~ batch; the KV term then caps it, so AI
+    asymptotes to 2N/(context*kv) as batch grows -- which for long contexts can
+    sit *below* the ridge for any batch (decode never becomes compute-bound).
+    """
+    flops = 2.0 * n_params * batch
+    bytes_moved = n_params * weight_dtype_bytes + batch * context_len * kv_bytes_per_tok
+    return flops / bytes_moved
+
+
+def prefill_intensity(n_params: int, prefill_tokens_per_step: int,
+                      weight_dtype_bytes: int = 2) -> float:
+    """Arithmetic intensity of a prefill step processing `prefill_tokens_per_step`.
+
+    GEMM-dominated: AI ~ 2*N*T / (N*w_bytes) = T / (w_bytes/2) = T for bf16.
+    (Attention adds a term that grows with prompt length, making long prompts
+    even more compute-bound; omitted here as it only strengthens the verdict.)
+    """
+    flops = 2.0 * n_params * prefill_tokens_per_step
+    bytes_moved = n_params * weight_dtype_bytes  # weights dominate; activations small
+    return flops / bytes_moved
+
+
+def decode_crossover_batch(arch: ModelArch, n_params: int, context_len: int,
+                           kv_bytes_per_tok: int, ridge: float,
+                           weight_dtype_bytes: int = 2) -> Optional[float]:
+    """Batch size at which decode AI reaches the ridge (becomes compute-bound).
+
+    Solve 2NB / (N*w + B*C*kv) = ridge for B. If the decode AI asymptote
+    2N/(C*kv) is already below the ridge, decode is bandwidth-bound at *every*
+    batch -> returns None (no crossover exists).
+    """
+    asymptote = (2.0 * n_params) / (context_len * kv_bytes_per_tok)
+    if asymptote <= ridge:
+        return None  # decode never reaches the ridge for this context
+    # ridge*(N*w + B*C*kv) = 2NB  ->  B (2N - ridge*C*kv) = ridge*N*w
+    denom = 2.0 * n_params - ridge * context_len * kv_bytes_per_tok
+    return (ridge * n_params * weight_dtype_bytes) / denom
+
+
+def render_roofline(arch: ModelArch, gpu: GpuRoofline, batch: int,
+                    context_len: int, prefill_chunk: int,
+                    kv_bytes_per_tok: int, weight_dtype_bytes: int) -> str:
+    n_params = estimate_param_count(arch)
+    ridge = gpu.ridge_point
+    L: list[str] = []
+    L.append("=" * 72)
+    L.append("ROOFLINE PREDICTION (Method C -- compute vs bandwidth)")
+    L.append("=" * 72)
+    L.append(f"  GPU: peak {gpu.peak_flops/1e12:.0f} TFLOP/s (bf16, dense)  "
+             f"bandwidth {gpu.peak_bandwidth_bytes_s/1e12:.3f} TB/s")
+    L.append(f"  RIDGE POINT = {ridge:.0f} FLOP/byte  "
+             f"(AI above -> compute-bound; below -> bandwidth-bound)")
+    L.append(f"  model ~{n_params/1e9:.2f}B params, {weight_dtype_bytes}B weights, "
+             f"{kv_bytes_per_tok/KIB:.0f} KiB/token KV")
+    L.append("")
+    ai_pre = prefill_intensity(n_params, prefill_chunk, weight_dtype_bytes)
+    L.append(f"  PREFILL  (chunk={prefill_chunk} tokens/step):  AI = {ai_pre:,.0f} FLOP/byte"
+             f"  -> {_classify(ai_pre, ridge)}")
+    ai_dec = decode_intensity(arch, n_params, batch, context_len, kv_bytes_per_tok,
+                              weight_dtype_bytes)
+    L.append(f"  DECODE   (batch={batch}, context={context_len}):  AI = {ai_dec:,.1f} FLOP/byte"
+             f"  -> {_classify(ai_dec, ridge)}")
+    asymptote = (2.0 * n_params) / (context_len * kv_bytes_per_tok)
+    L.append(f"           decode AI asymptote (batch->inf) = {asymptote:.1f} FLOP/byte")
+    cross = decode_crossover_batch(arch, n_params, context_len, kv_bytes_per_tok,
+                                   ridge, weight_dtype_bytes)
+    if cross is None:
+        L.append(f"           -> decode NEVER reaches the ridge at context={context_len}: "
+                 f"bandwidth-bound at every batch.")
+    else:
+        L.append(f"           -> decode crosses to compute-bound at batch >= {cross:.0f}.")
+    L.append("")
+    L.append("  Prediction to validate with DCGM PROF metrics (Method A):")
+    L.append("    prefill-heavy steps -> PIPE_TENSOR_ACTIVE high (compute);")
+    L.append("    decode-heavy steps  -> DRAM_ACTIVE high, tensor low (bandwidth).")
+    L.append("    The throughput ceiling is set by whichever phase saturates its roof.")
+    return "\n".join(L)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=str, default=None,
                     help="path to a HF config.json (default: built-in SmolLM3-3B)")
-    ap.add_argument("--gpu-memory-gib", type=float, default=80.0,
-                    help="total device memory in GiB (A100-80GB = 80)")
+    ap.add_argument("--gpu-memory-gib", type=float, default=40.0,
+                    help="total device memory in GiB (A100-40GB = 40)")
     ap.add_argument("--util", type=float, default=0.9, help="gpu_memory_utilization")
     ap.add_argument("--weight-gib", type=float, default=None,
                     help="measured weight size from vLLM startup log (overrides estimate)")
@@ -375,6 +510,14 @@ def main() -> None:
     ap.add_argument("--kv-dtype", type=str, default="bf16", choices=sorted(DTYPE_BYTES))
     ap.add_argument("--measured-num-blocks", type=int, default=None,
                     help="vLLM's reported '# GPU blocks: N' for gate #1")
+    ap.add_argument("--roofline", action="store_true",
+                    help="also print the Method-C roofline (compute vs bandwidth) prediction")
+    ap.add_argument("--roofline-batch", type=int, default=32,
+                    help="batch size for the decode roofline point (e.g. the plateau ~32)")
+    ap.add_argument("--peak-tflops", type=float, default=312.0,
+                    help="GPU peak bf16 TFLOP/s (A100-40GB dense = 312)")
+    ap.add_argument("--peak-bw-tbs", type=float, default=1.555,
+                    help="GPU peak HBM bandwidth in TB/s (A100-40GB = 1.555)")
     args = ap.parse_args()
 
     if args.config:
@@ -397,6 +540,18 @@ def main() -> None:
     print(render_report(arch, budget, args.prompt_len, args.output_len,
                         args.max_num_seqs, block_sizes, kv_dtype_bytes,
                         args.measured_num_blocks))
+
+    if args.roofline:
+        gpu = GpuRoofline(peak_flops=args.peak_tflops * 1e12,
+                          peak_bandwidth_bytes_s=args.peak_bw_tbs * 1e12)
+        per_tok = kv_bytes_per_token(arch, kv_dtype_bytes)
+        context = args.prompt_len + args.output_len
+        # prefill chunk defaults to vLLM's max_num_batched_tokens; approximate with
+        # the prompt length capped at a typical default if not separately known.
+        prefill_chunk = min(args.prompt_len, 2048)
+        print()
+        print(render_roofline(arch, gpu, args.roofline_batch, context,
+                             prefill_chunk, per_tok, kv_dtype_bytes))
 
 
 if __name__ == "__main__":

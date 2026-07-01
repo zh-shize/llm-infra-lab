@@ -8,7 +8,6 @@ budget arithmetic, paged fragmentation, and which constraint binds.
 
 import math
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -216,6 +215,66 @@ def test_zero_budget_yields_zero_capacity():
     p = pkc.predict_cliff(arch, budget, 16, 128, 128, max_num_seqs=256)
     assert p.num_kv_blocks == 0
     assert p.predicted_cliff_concurrency == 0
+
+
+# ---------------------------------------------------------------------------
+# Roofline (Method C)
+# ---------------------------------------------------------------------------
+def test_ridge_point_a100_40gb():
+    gpu = pkc.GpuRoofline()  # defaults = A100-40GB
+    # 312 TFLOP/s / 1.555 TB/s ~ 201 FLOP/byte
+    assert gpu.ridge_point == pytest.approx(312e12 / 1.555e12)
+    assert 195 < gpu.ridge_point < 205
+
+
+def test_prefill_is_compute_bound():
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    # GEMM-dominated: AI ~ tokens-per-step for bf16. 2048 >> ridge 201.
+    ai = pkc.prefill_intensity(n, prefill_tokens_per_step=2048, weight_dtype_bytes=2)
+    assert ai == pytest.approx(2048.0, rel=1e-6)
+    assert pkc._classify(ai, pkc.GpuRoofline().ridge_point) == "COMPUTE-bound"
+
+
+def test_decode_is_bandwidth_bound_at_plateau():
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    ai = pkc.decode_intensity(arch, n, batch=32, context_len=2304,
+                              kv_bytes_per_tok=kv)
+    assert ai < pkc.GpuRoofline().ridge_point          # far below ridge
+    assert pkc._classify(ai, pkc.GpuRoofline().ridge_point) == "bandwidth-bound"
+
+
+def test_decode_intensity_rises_with_batch():
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    lo = pkc.decode_intensity(arch, n, 8, 2304, kv)
+    hi = pkc.decode_intensity(arch, n, 128, 2304, kv)
+    assert hi > lo                                     # more batch -> higher AI
+
+
+def test_decode_asymptote_below_ridge_means_no_crossover():
+    # Long context (2304): asymptote 2N/(C*kv) ~ 36 < ridge 201 -> never compute-bound.
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    cross = pkc.decode_crossover_batch(arch, n, context_len=2304,
+                                       kv_bytes_per_tok=kv,
+                                       ridge=pkc.GpuRoofline().ridge_point)
+    assert cross is None
+
+
+def test_decode_crossover_exists_for_short_context():
+    # Short context raises the asymptote above the ridge -> a finite crossover batch.
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    cross = pkc.decode_crossover_batch(arch, n, context_len=128,
+                                       kv_bytes_per_tok=kv,
+                                       ridge=pkc.GpuRoofline().ridge_point)
+    assert cross is not None and cross > 0
 
 
 if __name__ == "__main__":
