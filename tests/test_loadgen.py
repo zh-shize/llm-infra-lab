@@ -1,0 +1,190 @@
+"""Unit tests for inference/loadgen/loadgen.py.
+
+The aiohttp IO path is smoke-tested on-node against a live server; the pure core
+-- percentiles, schedules, latency math, and crucially the coordinated-omission
+property -- is fully covered here with zero dependencies.
+"""
+
+import math
+import sys
+from pathlib import Path
+
+import pytest
+
+from inference.loadgen import loadgen as lg
+
+
+# ---------------------------------------------------------------------------
+# percentile
+# ---------------------------------------------------------------------------
+def test_percentile_linear_interpolation():
+    assert lg.percentile([1, 2, 3, 4], 50) == pytest.approx(2.5)
+    assert lg.percentile(list(range(1, 101)), 99) == pytest.approx(99.01)
+    assert lg.percentile([5], 99) == 5.0
+    assert lg.percentile([1, 2, 3, 4], 0) == 1.0
+    assert lg.percentile([1, 2, 3, 4], 100) == 4.0
+
+
+def test_percentile_empty_is_nan():
+    assert math.isnan(lg.percentile([], 50))
+
+
+def test_percentile_unsorted_input():
+    assert lg.percentile([4, 1, 3, 2], 50) == pytest.approx(2.5)
+
+
+# ---------------------------------------------------------------------------
+# ITL / TPOT
+# ---------------------------------------------------------------------------
+def test_itl_tpot_basic():
+    # tokens at t = 1, 2, 4, 7 -> gaps 1,2,3 ; tpot = (7-1)/3 = 2.0
+    itls, tpot = lg.compute_itl_tpot([1.0, 2.0, 4.0, 7.0])
+    assert itls == [1.0, 2.0, 3.0]
+    assert tpot == pytest.approx(2.0)
+
+
+def test_tpot_equals_mean_itl():
+    times = [0.0, 0.3, 0.7, 0.9, 1.6]
+    itls, tpot = lg.compute_itl_tpot(times)
+    assert tpot == pytest.approx(sum(itls) / len(itls))
+
+
+def test_itl_tpot_too_few_tokens():
+    assert lg.compute_itl_tpot([1.0]) == ([], pytest.approx(math.nan, nan_ok=True)) \
+        or math.isnan(lg.compute_itl_tpot([1.0])[1])
+    assert lg.compute_itl_tpot([])[0] == []
+
+
+# ---------------------------------------------------------------------------
+# Coordinated omission -- the property the whole open loop exists to preserve
+# ---------------------------------------------------------------------------
+def test_open_loop_measures_from_intended_time():
+    # Request scheduled for t=5.0 but the client could not dispatch until t=7.0
+    # (it was saturated). First token comes back at t=7.5.
+    # CO-correct TTFT must include the 2.0s the client could not send:
+    #   ttft = 7.5 - 5.0 = 2.5, NOT 7.5 - 7.0 = 0.5.
+    ttft, e2e, slip = lg.request_latency(
+        scheduled_time=5.0, send_time=7.0,
+        first_token_time=7.5, complete_time=9.0, mode="open")
+    assert ttft == pytest.approx(2.5)   # captures the hidden 2s, not 0.5
+    assert e2e == pytest.approx(4.0)    # 9.0 - 5.0
+    assert slip == pytest.approx(2.0)   # the client's own lateness, surfaced
+
+
+def test_closed_loop_measures_from_send_time():
+    # No schedule to slip against; latency is from the actual send.
+    ttft, e2e, slip = lg.request_latency(
+        scheduled_time=7.0, send_time=7.0,
+        first_token_time=7.5, complete_time=9.0, mode="closed")
+    assert ttft == pytest.approx(0.5)
+    assert e2e == pytest.approx(2.0)
+    assert slip == pytest.approx(0.0)
+
+
+def test_latency_handles_missing_first_token():
+    ttft, e2e, slip = lg.request_latency(0.0, 0.0, None, None, "open")
+    assert ttft is None and e2e is None
+
+
+# ---------------------------------------------------------------------------
+# Schedules
+# ---------------------------------------------------------------------------
+def test_poisson_schedule_is_monotonic_and_reproducible():
+    a = lg.poisson_schedule(rate=50, duration=10, seed=1)
+    b = lg.poisson_schedule(rate=50, duration=10, seed=1)
+    assert a == b                                  # seeded -> reproducible
+    assert a == sorted(a)                          # absolute times increase
+    assert all(0 <= t < 10 for t in a)             # within the window
+
+
+def test_poisson_schedule_count_matches_rate():
+    # ~rate*duration arrivals; loose bound (it's stochastic).
+    times = lg.poisson_schedule(rate=100, duration=20, seed=3)
+    assert 1800 < len(times) < 2200                # expected ~2000
+
+
+def test_poisson_inter_arrival_mean():
+    times = lg.poisson_schedule(rate=100, duration=60, seed=5)
+    gaps = [times[i] - times[i - 1] for i in range(1, len(times))]
+    assert sum(gaps) / len(gaps) == pytest.approx(1 / 100, rel=0.1)  # mean ~ 1/rate
+
+
+def test_segments_schedule_spans_and_orders():
+    sched = lg.schedule_from_segments([(10, 30), (100, 60), (10, 30)], seed=0)
+    assert sched == sorted(sched)
+    assert max(sched) < 120                        # total duration 30+60+30
+    # The dense middle segment should dominate the arrival count.
+    middle = [t for t in sched if 30 <= t < 90]
+    assert len(middle) > 0.7 * len(sched)
+
+
+# ---------------------------------------------------------------------------
+# Synthetic prompts -- exact length, distinct (anti prefix-cache)
+# ---------------------------------------------------------------------------
+def test_prompt_exact_length_and_range():
+    p = lg.make_synthetic_prompt(2048, seed=7, vocab_size=128256)
+    assert len(p) == 2048
+    assert all(10 <= tok < 128256 for tok in p)
+
+
+def test_prompts_distinct_across_requests():
+    p1 = lg.make_synthetic_prompt(128, seed=1)
+    p2 = lg.make_synthetic_prompt(128, seed=2)
+    assert p1 != p2          # different requests -> no shared prefix to cache
+    assert p1 == lg.make_synthetic_prompt(128, seed=1)  # but reproducible
+
+
+# ---------------------------------------------------------------------------
+# summarize
+# ---------------------------------------------------------------------------
+def _mk(req_id, ttft, e2e, token_times, ok=True, slip=0.0, out=None):
+    r = lg.RequestResult(req_id=req_id, scheduled_time=0.0, send_time=0.0,
+                         ttft=ttft, e2e=e2e, dispatch_slip=slip,
+                         token_times=token_times, success=ok)
+    r.output_tokens = out if out is not None else len(token_times)
+    return r
+
+
+def test_summarize_percentiles_and_throughput():
+    results = [
+        _mk(0, 0.10, 1.0, [0.10, 0.20, 0.30]),   # 3 tokens
+        _mk(1, 0.20, 2.0, [0.20, 0.45, 0.70]),   # 3 tokens
+        _mk(2, 0.30, 3.0, [0.30, 0.60, 0.90]),   # 3 tokens
+    ]
+    s = lg.summarize(results, wall_clock_s=3.0, tag="t", concurrency=4)
+    assert s["n_ok"] == 3 and s["n_err"] == 0
+    assert s["ttft_p50"] == pytest.approx(0.20)
+    assert s["throughput_tok_s"] == pytest.approx(9 / 3.0)   # 9 tokens / 3s
+    assert s["throughput_req_s"] == pytest.approx(3 / 3.0)
+    assert s["concurrency"] == 4
+
+
+def test_summarize_counts_errors_and_excludes_them():
+    results = [
+        _mk(0, 0.1, 1.0, [0.1, 0.2]),
+        _mk(1, None, None, [], ok=False),
+    ]
+    s = lg.summarize(results, wall_clock_s=1.0)
+    assert s["n_sent"] == 2 and s["n_ok"] == 1 and s["n_err"] == 1
+
+
+def test_summarize_surfaces_max_dispatch_slip():
+    results = [_mk(0, 0.1, 1.0, [0.1, 0.2], slip=0.05),
+               _mk(1, 0.1, 1.0, [0.1, 0.2], slip=0.40)]
+    s = lg.summarize(results, wall_clock_s=1.0)
+    assert s["max_dispatch_slip_s"] == pytest.approx(0.40)  # CO health signal
+
+
+def test_summarize_empty_is_safe():
+    s = lg.summarize([], wall_clock_s=1.0)
+    assert s["n_ok"] == 0 and s["ttft_p50"] is None
+
+
+def test_summary_columns_stable():
+    assert lg.SUMMARY_COLUMNS[0] == "tag"
+    assert "throughput_tok_s" in lg.SUMMARY_COLUMNS
+    assert "max_dispatch_slip_s" in lg.SUMMARY_COLUMNS
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
