@@ -1,0 +1,34 @@
+# Custom dcgm-exporter counter set for the llm-infra-lab roofline classification.
+#
+# The default dcgm-exporter counter set does NOT include the DCGM_FI_PROF_* profiling
+# metrics -- that is why GPU_UTIL was available but PIPE_TENSOR_ACTIVE / DRAM_ACTIVE were
+# not. This file re-declares the basic counters the existing dashboard panels use, PLUS the
+# profiling metrics that distinguish compute-bound from memory-bandwidth-bound.
+#
+# How to read the roofline metrics during a ramp:
+#   PIPE_TENSOR_ACTIVE near its ceiling, DRAM_ACTIVE low   -> COMPUTE-bound (tensor cores maxed)
+#   DRAM_ACTIVE near its ceiling, PIPE_TENSOR_ACTIVE low   -> MEMORY-BANDWIDTH-bound
+#   both modest, throughput still flat                     -> neither saturated; look elsewhere
+#                                                             (small-kernel / launch overhead)
+#
+# Format: DCGM field name, prometheus metric type, help text.
+# Caveat: PROF_* metrics use the DCGM profiling subsystem; confirm they report non-zero on
+# your driver with `curl localhost:9400/metrics | grep PROF_PIPE_TENSOR` after restart. On
+# some MIG / older-driver configs they require exclusive profiling access.
+
+# --- basic counters (keep the existing panels working) ---
+DCGM_FI_DEV_GPU_UTIL,           gauge, GPU utilization (%) -- coarse: time a kernel was resident
+DCGM_FI_DEV_FB_USED,            gauge, Framebuffer memory used (MiB)
+DCGM_FI_DEV_FB_FREE,            gauge, Framebuffer memory free (MiB)
+DCGM_FI_DEV_POWER_USAGE,        gauge, Power draw (W)
+DCGM_FI_DEV_SM_CLOCK,           gauge, SM clock (MHz)
+DCGM_FI_DEV_GPU_TEMP,           gauge, GPU temperature (C)
+
+# --- roofline / profiling metrics (the Method-A additions) ---
+DCGM_FI_PROF_GR_ENGINE_ACTIVE,  gauge, Graphics/compute engine active ratio (0-1)
+DCGM_FI_PROF_SM_ACTIVE,         gauge, Fraction of time at least one warp was active on an SM (0-1)
+DCGM_FI_PROF_SM_OCCUPANCY,      gauge, Fraction of resident warps vs max supported (0-1)
+DCGM_FI_PROF_PIPE_TENSOR_ACTIVE, gauge, Tensor-core pipe active ratio (0-1) -- COMPUTE-bound signal
+DCGM_FI_PROF_DRAM_ACTIVE,       gauge, Memory (HBM) interface active ratio (0-1) -- BANDWIDTH-bound signal
+DCGM_FI_PROF_PCIE_TX_BYTES,     gauge, PCIe bytes transmitted
+DCGM_FI_PROF_PCIE_RX_BYTES,     gauge, PCIe bytes received
