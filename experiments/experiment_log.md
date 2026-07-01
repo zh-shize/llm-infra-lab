@@ -237,7 +237,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 
 ## Inference runs
 
-### SERVE-001
+### SERVE-000
 - **Date:** YYYY-MM-DD
 - **Goal:** (e.g. vLLM baseline / concurrency ramp / KV-cache saturation / TP sweep / long-prompt interference)
 - **Config:** model · TP degree · `--gpu-memory-utilization` · `--max-num-seqs` · `--max-model-len` · `--max-num-batched-tokens` · dtype · chunked prefill (on/off)
@@ -246,5 +246,54 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - **Observations:** where the knee was, what saturated first, tail-latency behavior
 - **Incidents spawned:** `#NNNN`, ...
 
-### SERVE-002
-- ...
+### SERVE-001
+- **Date:** 2026-06-28
+- **Goal:** vLLM dryrun and baseline
+- **Config:** model · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 512 · `--max-model-len` 4096 · `--max-num-batched-tokens` 2048/8192 · dtype bf16 · chunked prefill on
+- **Load profile:** request rate / concurrency level(s) · prompt-length distribution · output-length distribution
+- **Command:**:
+  - bs16 first dry run:
+    - `BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+    - `python inference/scrape_metrics.py --tag bs16 --out run_bs16_metrics.csv`
+    - `python inference/loadgen/loadgen.py --mode closed \
+      --concurrency 1,2,4,8,16,32,64,128,178,256 --duration 30 \
+      --prompt-len 2048 --output-len 256 --model smollm3-3b \
+      --tag bs16 --out-prefix run_bs16`
+  - bs16 run with mbt8192:
+    - `MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+    - `python inference/scrape_metrics.py --tag mbt_8192 --out run_mbt_8192_metrics.csv`
+    - `python inference/loadgen/loadgen.py --mode closed \
+      --concurrency 16,32,64,128,160,176,192,224,256 \
+      --duration 30 \
+      --prompt-len 2048 --output-len 256 \
+      --model smollm3-3b \
+      --tag mbt8192 --out-prefix run_mbt8192`
+  - bs16 run with 2000 prompt-len:
+    - `BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+    - `python inference/scrape_metrics.py --tag bs16_2000 --out run_bs16_2000_metrics.csv`
+    - `python inference/loadgen/loadgen.py --mode closed \
+      --concurrency 8,16,32,64,128,160,176,192,256 --duration 30 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag bs16_2000 --out-prefix run_bs16_2000`
+  - bs32 run with 2000 prompt-len:
+    - `BLOCK_SIZE=32 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+    - `python inference/scrape_metrics.py --tag bs32_2000 --out run_bs32_2000_metrics.csv`
+    - `python inference/loadgen/loadgen.py --mode closed \
+      --concurrency 8,16,32,64,128,160,176,192,256 --duration 30 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag bs32_2000 --out-prefix run_bs32_2000`
+- **Metrics:**
+  - bs16 first dry run: peak throughput 1,944 tok/s · TTFT p99 @ c=128 9.59s · preemptions_total 12 · peak KV-cache util 100% · peak running 187
+  - bs16 run with mbt8192: peak throughput 2,282 tok/s · TTFT p99 @ c=128 7.84s · preemptions_total 56 · peak KV-cache util 100% · peak running 191
+  - bs16 run with 2000 prompt-len: peak throughput 2,174 tok/s · TTFT p99 @ c=128 7.76s · preemptions_total 29 · peak KV-cache util 100% · peak running 191
+  - bs32 run with 2000 prompt-len: peak throughput 2,118tok/s · TTFT p99 @ c=128 7.74s · preemptions_total 28 · peak KV-cache util 100% · peak running 190
+- **Observations:**
+  - Where the knee was: Throughput saturated at concurrency ~32, while the separate KV-memory cliff sat much higher at ~190.
+  - What saturated first: Memory bandwidth (DRAM-active > tensor-active), not compute or KV cache.
+  - Tail-latency behavior: Throughput flatlined after the knee while TTFT P99 climbed without bound (0.48s → ~32s).
+- **Incidents spawned:**
+  - incident_0009: KV-cache throughput cliff (and the bandwidth bound that hides it)
+  - incident_0010: Incident 0010 — block_size barely moves the cliff (fragmentation at long sequences)
+- Cost:
+  * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  5.26 hour.
+  * Total cost: $1.99/hour * 5.26 hour = $10.47
