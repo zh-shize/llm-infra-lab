@@ -248,9 +248,9 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 
 ### SERVE-001
 - **Date:** 2026-06-28
-- **Goal:** vLLM dryrun and baseline
-- **Config:** model · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 512 · `--max-model-len` 4096 · `--max-num-batched-tokens` 2048/8192 · dtype bf16 · chunked prefill on
-- **Load profile:** request rate / concurrency level(s) · prompt-length distribution · output-length distribution
+- **Goal:** vLLM dryrun and Inference I-1 experiment: KV-cache throughput cliff — predict-then-measure on vLLM (SmolLM3-3B, A100-40GB)
+- **Config:** model HuggingFaceTB/SmolLM3-3B · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 512 · `--max-model-len` 4096 · `--max-num-batched-tokens` 2048/8192 · dtype bf16 · chunked prefill on
+- **Load profile:** request rate / concurrency level(s) 16,32,64,128,160,176,192,224,256 · prompt-length distribution 2046/2000· output-length distribution 256/250
 - **Command:**:
   - bs16 first dry run:
     - `BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
