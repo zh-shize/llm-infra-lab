@@ -1,0 +1,13 @@
+# Auto-wires the Prometheus datasource on startup so an ephemeral node comes up
+# ready -- no manual "Add datasource" click. The fixed uid "prometheus" is what
+# the provisioned dashboard panels reference, so do not rename it.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: true

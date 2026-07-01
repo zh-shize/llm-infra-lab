@@ -2,30 +2,62 @@
 # Bring up on a burst node with:  docker compose up -d
 # Requires the NVIDIA Container Toolkit (so dcgm-exporter can see the GPUs).
 #
-# Then: open Grafana at :3000 (admin/admin), add Prometheus (http://prometheus:9090) as a
-# datasource, and import dashboard ID 12239 (NVIDIA DCGM).
+# --- WHY THIS EXISTS ALONGSIDE inference/scrape_metrics.py ---
+# Two halves of the plot policy, not redundant:
+#   * scrape_metrics.py -> CSV -> committed matplotlib figures (self-computed data)
+#   * this stack        -> Grafana -> the live "money-shot" SCREENSHOT of the cliff
+# They scrape the same vLLM /metrics, but DCGM adds the HARDWARE layer vLLM can't
+# see (GPU util, HBM memory, power). The strong screenshot overlays both: vLLM
+# preemptions spiking at the same instant DCGM shows the card pinned.
 #
-# PERSIST BEFORE TEAR-DOWN: export the Grafana dashboards (and/or screenshot) — the node is
-# ephemeral and Grafana/Prometheus state dies with it.
+# --- EPHEMERAL NODE: PERSIST BEFORE TEAR-DOWN ---
+# No volumes by design (short bursts; the CSV is the durable record). Before
+# `docker compose down` / node teardown, snapshot what you want to keep:
+#   curl -s localhost:3000/api/dashboards/uid/cliff-overview > cliff_dashboard.json
+#   # and/or just screenshot the Grafana panels.
+#
+# NOTE: image tags are pinned for reproducibility. Verify/bump them for the run;
+# in particular the dcgm-exporter tag must match your GPU driver / DCGM version.
 
 services:
   dcgm-exporter:
-    image: nvidia/dcgm-exporter:latest
+    image: nvidia/dcgm-exporter:3.3.9-3.6.1-ubuntu22.04   # verify vs your driver
     cap_add: [SYS_ADMIN]
+    # Use the custom counter set so the DCGM_FI_PROF_* roofline metrics are exported
+    # (the default set omits them). -f points dcgm-exporter at the mounted file.
+    command: ["-f", "/etc/dcgm-exporter/custom-counters.csv"]
+    volumes:
+      - ./dcgm-counters.csv:/etc/dcgm-exporter/custom-counters.csv:ro
     deploy:
       resources:
         reservations:
           devices:
             - capabilities: [gpu]
     ports: ["9400:9400"]
-
+ 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.1.0
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # vLLM runs on the HOST (bare `vllm serve`), not in this compose network, so
+    # Prometheus reaches it via host.docker.internal. On Docker Desktop that name
+    # resolves automatically; on a bare LINUX burst node it does NOT unless we map
+    # it to the gateway, which is what this line does. Without it the vLLM panel
+    # is silently empty.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports: ["9090:9090"]
-
+ 
   grafana:
-    image: grafana/grafana:latest
-    ports: ["3000:3000"]
+    image: grafana/grafana:11.4.0
     depends_on: [prometheus]
+    environment:
+      # Provisioned datasource + dashboards (see ./grafana/provisioning). No
+      # click-through setup on every ephemeral node.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"   # screenshots without a login prompt
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Admin"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]

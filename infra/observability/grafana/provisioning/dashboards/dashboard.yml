@@ -1,0 +1,16 @@
+# Loads any dashboard JSON dropped into /var/lib/grafana/dashboards (mounted from
+# ./grafana/dashboards in compose). The cliff dashboard ships there. You can also
+# drop the NVIDIA DCGM dashboard (grafana.com ID 12239) JSON into the same folder
+# for the full hardware view -- it will be picked up automatically.
+apiVersion: 1
+
+providers:
+  - name: llm-infra-lab
+    orgId: 1
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 10
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

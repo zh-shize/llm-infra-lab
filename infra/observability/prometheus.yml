@@ -1,10 +1,22 @@
 global:
-  scrape_interval: 5s   # high-frequency: you want to SEE the spike when it breaks
+  # 1s, not 5s: the cliff and the burst (#2) are sub-5s transients -- preemption
+  # onset can come and go inside one 5s window. 1s matches scrape_metrics.py's CSV
+  # cadence so the Grafana timeline and the CSV line up. Fine for short ephemeral
+  # bursts; you would not run 1s scraping for hours (TSDB growth + target load).
+  scrape_interval: 1s
+  scrape_timeout: 1s
 
 scrape_configs:
-  # GPU / system metrics (training + inference)
+  # GPU / system hardware metrics (training + inference): util, HBM memory, power.
   - job_name: dcgm
     static_configs:
       - targets: ["dcgm-exporter:9400"]
 
-  # TODO: vLLM serving metrics job — enable in Phase 3.
+  # vLLM serving metrics (Phase 3): cache_usage, preemptions, queue depth, token
+  # counters. vLLM runs on the HOST, so the target is host.docker.internal, which
+  # resolves only because docker-compose maps it to host-gateway (see the compose
+  # extra_hosts note). Adjust the port if you served on something other than 8000.
+  - job_name: vllm
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
