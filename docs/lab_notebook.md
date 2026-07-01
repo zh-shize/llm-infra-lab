@@ -95,6 +95,11 @@
 - What does not worked:
   1. Found interesting memory dip and grad_norm spike at step 79 in multiple runs (even in baseline run). Dig into it and find the root cause it due to the runt batch issue. Summarize a section in [known_artifact.md](./known_artifacts.md#step-79-grad_norm-spike--memory-dip--the-unaligned-dataset-runt-batch)
 
+### Session 5 — 2026-06-30 - Phase 3 Inference Throughput and KV Cache Memory Concurrency Sweep
+- What I setup: A100-40GB serving SmolLM3-3B on vLLM with a closed-loop load generator, a metrics scraper, a Prometheus/Grafana/DCGM stack, and an analytical predictor run before the GPU.
+- What went well: Predict-then-measure held — KV/token confirmed to the byte, batch saturation (~190) near the predicted ~172, and the bandwidth-bound verdict confirmed by the roofline counters.
+- What didn't work: GPU util was useless for identifying the bottleneck, the KV cliff only expressed weakly (shielded by the bandwidth bound), and the decode-duty-cycle mechanism still needs a kernel profile to confirm.
+
 ---
 
 ## Incidents
@@ -107,6 +112,8 @@ Index of postmortems in `docs/incidents/`:
 - [ ] `0006-One slow rank taxes all eight: the straggler and the synchronous collective` - [incident_0006](./incidents/incident_0006.md)
 - [ ] `0007-Killing a rank mid-step: the cascade, the monitoring blind spot, and a verified resume` - [incident_0007](./incidents/incident_0007.md)
 - [ ] `0008-A corrupted batch, a device-side assert, and a traceback that lies` - [incident_0008](./incidents/incident_0008.md)
+- [ ] `0009-KV-cache throughput cliff (and the bandwidth bound that hides it)` - [incident_0009](./incidents/incident_0009.md)
+- [ ] `0010-block_size barely moves the cliff (fragmentation at long sequences)` - [incident_0010](./incidents/incident_0010.md)
 
 ## Plots
 Index of figures in `docs/plots/`:
