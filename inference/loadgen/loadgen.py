@@ -206,13 +206,19 @@ def summarize(results: list[RequestResult], wall_clock_s: float,
         "wall_clock_s": round(wall_clock_s, 3),
         "throughput_tok_s": round(out_tokens / wall_clock_s, 2) if wall_clock_s > 0 else None,
         "throughput_req_s": round(len(ok) / wall_clock_s, 3) if wall_clock_s > 0 else None,
-        "ttft_p50": p(ttfts, 50), "ttft_p99": p(ttfts, 99),
+        "ttft_p50": p(ttfts, 50), "ttft_p99": p(ttfts, 99), "ttft_p999": p(ttfts, 99.9),
         "tpot_p50": p(tpots, 50), "tpot_p99": p(tpots, 99),
         "itl_p50": p(pooled_itls, 50), "itl_p99": p(pooled_itls, 99),
-        "e2e_p50": p(e2es, 50), "e2e_p99": p(e2es, 99),
+        "e2e_p50": p(e2es, 50), "e2e_p99": p(e2es, 99), "e2e_p999": p(e2es, 99.9),
         "ttft_mean": round(sum(ttfts) / len(ttfts), 6) if ttfts else None,
-        # CO health: if max dispatch slip is large, the client could not keep up
-        # and the open-loop tail numbers past that point are suspect.
+        # CO health: dispatch_slip is the validity gate for open-loop. In a correct
+        # open-loop run, server slowness inflates ttft/e2e (above) while slip stays
+        # ~0 (sending is decoupled from completion). Slip growing => the client
+        # could not dispatch on schedule (compute-bound or hidden back-pressure) and
+        # the offered load was NOT what was set -> the run is invalid, not a finding.
+        # We report the distribution, not just the max, so it can be judged.
+        "slip_p50": p(slips, 50), "slip_p99": p(slips, 99),
+        "slip_mean": round(sum(slips) / len(slips), 6) if slips else None,
         "max_dispatch_slip_s": round(max(slips), 4) if slips else None,
     }
 
@@ -373,6 +379,20 @@ def _write_requests_csv(path: str, results: list[RequestResult], tag: str) -> No
                         "success": r.success, "error": r.error})
 
 
+def _print_open_line(s: dict) -> None:
+    """One line per open-loop run, foregrounding the tail and the CO validity gate."""
+    slip_mean = s.get("slip_mean")
+    slip_max = s.get("max_dispatch_slip_s")
+    # The validity gate: in a correct open-loop run slip stays ~0 even when the
+    # server is slow. Growing slip => offered load != intended -> run INVALID.
+    invalid = (slip_mean is not None and slip_mean > 0.05) or \
+              (slip_max is not None and slip_max > 0.5)
+    gate = "  <== SLIP HIGH: offered-load invalid, tail not trustworthy" if invalid else ""
+    print(f"    n_ok={s['n_ok']}  req/s={s['throughput_req_s']}  "
+          f"ttft_p99={s['ttft_p99']}  ttft_p999={s['ttft_p999']}  "
+          f"e2e_p999={s['e2e_p999']}  slip(mean/max)={slip_mean}/{slip_max}{gate}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -384,6 +404,9 @@ def main() -> None:
                     help="closed mode: comma-separated levels to sweep")
     ap.add_argument("--rate", type=float, default=None,
                     help="open mode: constant Poisson rate (req/s)")
+    ap.add_argument("--rate-sweep", default=None,
+                    help="open mode: comma-separated rates to sweep, e.g. "
+                         "'2,3,5,6,7,9,11' -- each held for --duration (gate #2 curve)")
     ap.add_argument("--rate-schedule", default=None,
                     help="open mode burst: 'rate:dur,rate:dur,...' "
                          "e.g. 10:30,100:60,10:30")
@@ -424,26 +447,38 @@ def main() -> None:
             print(f"    n_ok={s['n_ok']} tok/s={s['throughput_tok_s']} "
                   f"ttft_p99={s['ttft_p99']} tpot_p99={s['tpot_p99']}")
     else:
-        if args.rate_schedule:
-            segments = [(float(a), float(b)) for a, b in
-                        (seg.split(":") for seg in args.rate_schedule.split(","))]
-            schedule = schedule_from_segments(segments, seed=args.seed)
-            label = f"sched[{args.rate_schedule}]"
-        elif args.rate:
-            schedule = poisson_schedule(args.rate, cfg.duration, seed=args.seed)
-            label = f"rate{args.rate}"
+        if args.rate_sweep:
+            rates = [float(x) for x in args.rate_sweep.split(",")]
+            for rt in rates:
+                tag = args.tag or f"rate{rt}"
+                sched = poisson_schedule(rt, cfg.duration, seed=args.seed)
+                print(f"[open] rate={rt} req/s for {cfg.duration}s "
+                      f"({len(sched)} scheduled) ...")
+                results, wall = asyncio.run(run_open(cfg, sched))
+                s = summarize(results, wall, tag=tag, rate=rt)
+                summaries.append(s)
+                all_requests.extend(results)
+                _print_open_line(s)
         else:
-            ap.error("open mode needs --rate or --rate-schedule")
-        tag = args.tag or label
-        print(f"[open] {label}: {len(schedule)} requests scheduled ...")
-        results, wall = asyncio.run(run_open(cfg, schedule))
-        s = summarize(results, wall, tag=tag, rate=args.rate)
-        summaries.append(s)
-        all_requests.extend(results)
-        slip = s["max_dispatch_slip_s"]
-        warn = "  <-- client saturated, tail suspect" if slip and slip > 0.25 else ""
-        print(f"    n_ok={s['n_ok']} tok/s={s['throughput_tok_s']} "
-              f"ttft_p99={s['ttft_p99']} max_slip={slip}{warn}")
+            if args.rate_schedule:
+                segments = [(float(a), float(b)) for a, b in
+                            (seg.split(":") for seg in args.rate_schedule.split(","))]
+                schedule = schedule_from_segments(segments, seed=args.seed)
+                label = f"sched[{args.rate_schedule}]"
+                rate_val = None
+            elif args.rate:
+                schedule = poisson_schedule(args.rate, cfg.duration, seed=args.seed)
+                label = f"rate{args.rate}"
+                rate_val = args.rate
+            else:
+                ap.error("open mode needs --rate, --rate-sweep, or --rate-schedule")
+            tag = args.tag or label
+            print(f"[open] {label}: {len(schedule)} requests scheduled ...")
+            results, wall = asyncio.run(run_open(cfg, schedule))
+            s = summarize(results, wall, tag=tag, rate=rate_val)
+            summaries.append(s)
+            all_requests.extend(results)
+            _print_open_line(s)
 
     with open(f"{out_prefix}_summary.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=SUMMARY_COLUMNS)
