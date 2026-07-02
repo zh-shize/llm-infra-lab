@@ -100,6 +100,17 @@
 - What went well: Predict-then-measure held — KV/token confirmed to the byte, batch saturation (~190) near the predicted ~172, and the bandwidth-bound verdict confirmed by the roofline counters.
 - What didn't work: GPU util was useless for identifying the bottleneck, the KV cliff only expressed weakly (shielded by the bandwidth bound), and the decode-duty-cycle mechanism still needs a kernel profile to confirm.
 
+### Session 6 — 2026-07-01 — Phase 3 Inference: burst & tail-latency under open-loop load (vLLM)
+- **What I set up:** A100-40GB serving SmolLM3-3B on vLLM with an open-loop load generator (fixed arrival rate λ, not fixed concurrency). Ran an analytical predictor first, then on the GPU: a validity run (to confirm the generator is truly open-loop), a gate-#1 baseline run (to measure the service rate μ), and two burst runs as an A/B on burst duration.
+- **What went well:**
+  - Predict-then-measure held: the stability threshold landed at λ ≈ μ ≈ 7 req/s.
+  - Gate #1 confirmed μ is a *bandwidth*-determined rate (consistent with I-1).
+  - The validity run confirmed the generator dispatched on schedule even under overload (slip ≈ 0 while completions pinned at μ) — it's genuinely open-loop.
+  - The two burst runs confirmed the longer burst degraded the drain rate, which is *why* recovery is super-linear.
+- **What didn't go as predicted (and the finding it produced):**
+  - Run B-1 (10 s burst @ 2μ) recovered in **14 s** — *faster* than the ~27 s predicted with degraded μ. Refined the prediction: short bursts recover at the *healthy* rate; degradation needs *sustained* overload.
+  - Run B-2 (20 s burst @ 2μ) then recovered in **46 s** — a 2× burst produced a **3.3× recovery (super-linear)**, confirming the degrading-μ mechanism.
+
 ---
 
 ## Incidents
@@ -114,6 +125,7 @@ Index of postmortems in `docs/incidents/`:
 - [ ] `0008-A corrupted batch, a device-side assert, and a traceback that lies` - [incident_0008](./incidents/incident_0008.md)
 - [ ] `0009-KV-cache throughput cliff (and the bandwidth bound that hides it)` - [incident_0009](./incidents/incident_0009.md)
 - [ ] `0010-block_size barely moves the cliff (fragmentation at long sequences)` - [incident_0010](./incidents/incident_0010.md)
+- [ ] `0011-Tail latency, the stability threshold, and why burst recovery is super-linear` - [incident_0011](./incidents/incident_0011.md)
 
 ## Plots
 Index of figures in `docs/plots/`:

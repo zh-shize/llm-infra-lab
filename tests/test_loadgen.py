@@ -7,7 +7,6 @@ property -- is fully covered here with zero dependencies.
 
 import math
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -175,15 +174,54 @@ def test_summarize_surfaces_max_dispatch_slip():
     assert s["max_dispatch_slip_s"] == pytest.approx(0.40)  # CO health signal
 
 
+def test_summarize_reports_p999_tail():
+    # The worst 0.5% are slow: p99 (worst 1%) is diluted by fast requests and stays
+    # near baseline, while p999 (worst 0.1%) sits inside the slow band and exposes it.
+    # NB: p999 needs enough tail samples to be meaningful -- a single outlier in 1000
+    # lands on the interpolation boundary and gets pulled toward baseline. That is the
+    # real-world caveat; here we use 2000 requests with a 10-sample slow tail.
+    results = [_mk(i, 0.1, 1.0, [0.1, 0.2]) for i in range(1990)]
+    results += [_mk(1990 + j, 5.0, 6.0, [5.0, 5.1]) for j in range(10)]
+    s = lg.summarize(results, wall_clock_s=1.0)
+    assert s["ttft_p99"] < 1.0     # worst 1% still mostly baseline
+    assert s["ttft_p999"] > 1.0    # worst 0.1% is inside the slow tail
+    assert s["e2e_p999"] > 1.0
+
+
+def test_summarize_slip_distribution_is_reported():
+    # Slip distribution (not just max) is the open-loop validity gate.
+    results = [_mk(i, 0.1, 1.0, [0.1, 0.2], slip=0.0) for i in range(98)]
+    results += [_mk(98, 0.1, 1.0, [0.1, 0.2], slip=0.30),
+                _mk(99, 0.1, 1.0, [0.1, 0.2], slip=0.60)]
+    s = lg.summarize(results, wall_clock_s=1.0)
+    assert s["slip_p50"] == pytest.approx(0.0)      # median dispatch on time
+    assert s["slip_p99"] > 0.0                        # tail of slip visible
+    assert s["slip_mean"] is not None
+    assert s["max_dispatch_slip_s"] == pytest.approx(0.60)
+
+
 def test_summarize_empty_is_safe():
     s = lg.summarize([], wall_clock_s=1.0)
     assert s["n_ok"] == 0 and s["ttft_p50"] is None
+    assert s["ttft_p999"] is None and s["slip_p99"] is None
 
 
 def test_summary_columns_stable():
     assert lg.SUMMARY_COLUMNS[0] == "tag"
     assert "throughput_tok_s" in lg.SUMMARY_COLUMNS
     assert "max_dispatch_slip_s" in lg.SUMMARY_COLUMNS
+    # I-2 additions: deep-tail percentiles and slip distribution
+    for c in ("ttft_p999", "e2e_p999", "slip_p50", "slip_p99", "slip_mean"):
+        assert c in lg.SUMMARY_COLUMNS
+
+
+def test_burst_schedule_request_count_scales_with_rate():
+    # A burst segment should contribute proportionally more arrivals.
+    steady = lg.schedule_from_segments([(5, 20)], seed=0)
+    withburst = lg.schedule_from_segments([(5, 20), (50, 20)], seed=0)
+    # the 50-req/s segment should add roughly 10x the arrivals of a 5-req/s one
+    added = len(withburst) - len(steady)
+    assert added > 5 * len(steady)  # clearly super-linear vs the steady segment
 
 
 if __name__ == "__main__":

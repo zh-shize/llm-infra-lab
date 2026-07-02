@@ -297,3 +297,56 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - Cost:
   * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  5.26 hour.
   * Total cost: $1.99/hour * 5.26 hour = $10.47
+
+
+### SERVE-002
+- **Date:** 2026-07-01
+- **Goal:** Burst & tail-latency under open-loop load on vLLM (SmolLM3-3B, A100-40GB)
+- **Config:** model HuggingFaceTB/SmolLM3-3B · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 512 · `--max-model-len` 4096 · `--max-num-batched-tokens` 2048· dtype bf16 · chunked prefill on
+- **Load profile:** request rate / concurrency level(s) 16,32,64,128,160,176,192,224,256 · prompt-length distribution 2000· output-length distribution 250
+- **Command:**:
+  - `BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+  -  Gate #1 — measure sustained μ:
+    - `python inference/scrape_metrics.py --tag i2_mu --out i2_mu_scrape.csv`
+    - `python inference/loadgen/loadgen.py --mode closed \
+      --concurrency 64 --duration 120 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag mu --out-prefix i2_mu`
+  - Validity gate run:
+    - before trusting any open-loop tail number, prove the generator doesn't back-pressure. Run deliberately into overload (2×μ) briefly
+    - `python inference/scrape_metrics.py --tag i2_decouple --out i2_decouple_scrape.csv`
+    - `python inference/loadgen/loadgen.py --mode open \
+      --rate 14 --duration 30 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag decouple --out-prefix i2_decouple`
+  - Run A — stability sweep:
+    - `python inference/scrape_metrics.py --tag i2_sweep --out i2_sweep_scrape.csv`
+    - `python inference/loadgen/loadgen.py --mode open \
+      --rate-sweep "2,3,5,6,6.5,6.75,7,7.5,9,11" --duration 60 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag sweep --out-prefix i2_sweep`
+  - Run B-1 (10 s burst @ 2μ) — burst / recovery:
+    - `python inference/scrape_metrics.py --tag i2_burst_10 --out i2_burst_10_scrape.csv`
+    - `python inference/loadgen/loadgen.py --mode open \
+      --rate-schedule "3.5:60,14:10,3.5:150" \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag burst10 --out-prefix i2_burst10`
+  - Run B-2 (20 s burst @ 2μ) — burst / recovery:
+    - `python inference/scrape_metrics.py --tag i2_burst_20 --out i2_burst_20_scrape.csv`
+    - `python inference/loadgen/loadgen.py --mode open \
+      --rate-schedule "3.5:60,14:20,3.5:180" \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag burst20 --out-prefix i2_burst_20`
+- **Metrics:**
+  - Run A — stability sweep: peak throughput @λ=7.5 1,625 tok/s · TTFT p99 knee @λ=7.5 1.81s · preemptions_total 26 · peak KV-cache util 100% · peak running 188
+  - Run B-1 (10 s burst @ 2μ): RECOVERY (last-elev) 14s · Peak TTFT 6.6s · preemptions_total 12 · peak KV-cache util 100% · peak running 187
+  - Run B-2 (20 s burst @ 2μ) RECOVERY (last-elev) 46s · Peak p99 19s · preemptions_total 20 · peak KV-cache util 100% · peak running 188
+- **Observations:**
+  - Gate #1 run confirmed The stability threshold will be a bandwidth-determined rate (similar results like I-1 experiment).
+  - Validity gate run confirmed the client dispatched on schedule despite the server being overloaded (the open loop load generator works).
+  - The two burst run confirmed the longer burst degraded the drain rate, and that is *why* recovery is super-linear.
+- **Incidents spawned:**
+  - incident_0011: Tail latency, the stability threshold, and why burst recovery is super-linear
+- Cost:
+  * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  1.88 hour.
+  * Total cost: $1.99/hour * 1.88 hour = $3.73
