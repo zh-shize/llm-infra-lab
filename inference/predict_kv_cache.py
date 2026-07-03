@@ -490,13 +490,109 @@ def render_roofline(arch: ModelArch, gpu: GpuRoofline, batch: int,
     return "\n".join(L)
 
 
+# ===========================================================================
+# Prefill/decode interference (experiment #4) -- step-time model
+# ===========================================================================
+# vLLM runs prefill and decode in the SAME synchronous step. A step over
+# (prefill_chunk + decode_batch) tokens takes max(compute, bandwidth) time; a
+# decode request's inter-token latency (ITL) IS the duration of whatever step it
+# lands in. So when a big prefill chunk shares a step with decode, that step is
+# long and every in-flight decode stalls -- interference. The knob is chunked
+# prefill (max_num_batched_tokens = mbt), which caps the prefill chunk size:
+#
+#   high mbt -> few big chunks -> one long step -> big ITL spike, low TTFT
+#   low  mbt -> many small chunks -> gentle steps -> smooth ITL, but...
+#
+# ...below a crossover chunk size the per-step BANDWIDTH floor (reading weights
+# every step) dominates, so spreading prefill over many bandwidth-floored steps
+# INFLATES TTFT. That crossover is the roofline ridge again: chunk where prefill
+# compute-time == weight-read bandwidth-time. The interesting mbt is near it.
+#
+# These are roofline FLOORS (the Transformers backend inflates absolutes); the
+# ratios and the SHAPE of the tradeoff are the backend-robust, testable parts.
+
+
+def mixed_step_time(n_params: int, prefill_chunk: int, decode_batch: int,
+                    decode_context: int, kv_bytes_per_tok: int,
+                    gpu: GpuRoofline, weight_dtype_bytes: int = 2):
+    """Time of one step over (prefill_chunk + decode_batch) tokens.
+
+    Returns (step_s, compute_s, bandwidth_s, bound) where bound is which roof
+    binds. compute ~ 2*N*tokens/peak_flops ; bandwidth ~ (weights + decode KV
+    read)/peak_bw (weights are read once per step regardless of token count).
+    """
+    tokens = prefill_chunk + decode_batch
+    compute_s = 2.0 * n_params * tokens / gpu.peak_flops
+    kv_read = decode_batch * decode_context * kv_bytes_per_tok
+    bw_bytes = n_params * weight_dtype_bytes + kv_read
+    bandwidth_s = bw_bytes / gpu.peak_bandwidth_bytes_s
+    step = max(compute_s, bandwidth_s)
+    return step, compute_s, bandwidth_s, ("compute" if compute_s >= bandwidth_s else "bandwidth")
+
+
+def ridge_crossover_chunk(n_params: int, gpu: GpuRoofline,
+                          weight_dtype_bytes: int = 2) -> float:
+    """Prefill chunk size where per-step compute-time == weight-read bandwidth-time.
+
+    Below this, prefill steps are bandwidth-floored (spreading prefill over many
+    such steps inflates TTFT); above it, prefill steps are compute-bound.
+        2*N*chunk/peak_flops = N*w_bytes/peak_bw
+        chunk = w_bytes * peak_flops / (2 * peak_bw)
+    """
+    return weight_dtype_bytes * gpu.peak_flops / (2.0 * gpu.peak_bandwidth_bytes_s)
+
+
+def render_interference(arch: ModelArch, gpu: GpuRoofline, n_params: int,
+                        decode_batch: int, decode_context: int,
+                        aggressor_prompt: int, mbt_values: list[int],
+                        kv_bytes_per_tok: int, weight_dtype_bytes: int) -> str:
+    L: list[str] = []
+    L.append("=" * 78)
+    L.append("PREFILL/DECODE INTERFERENCE PREDICTION (experiment #4 -- step-time model)")
+    L.append("=" * 78)
+    L.append(f"  victim (decode): batch={decode_batch}, context={decode_context} tokens")
+    L.append(f"  aggressor (prefill): prompt={aggressor_prompt} tokens")
+    L.append("")
+
+    # baseline decode-only ITL (no prefill in the step)
+    base_itl, _, _, _ = mixed_step_time(n_params, 0, decode_batch, decode_context,
+                                        kv_bytes_per_tok, gpu, weight_dtype_bytes)
+    L.append(f"  BASELINE decode ITL (no prefill)   = {base_itl*1e3:7.2f} ms  (bandwidth floor)")
+    ridge = ridge_crossover_chunk(n_params, gpu, weight_dtype_bytes)
+    L.append(f"  TTFT-inflation crossover chunk     ~ {ridge:6.0f} tokens  "
+             f"(below this, prefill steps are bandwidth-floored -> TTFT grows)")
+    L.append("")
+    L.append(f"  {'mbt':>6} {'chunk':>6} {'chunks':>6} {'stepITL':>8} {'ITLx':>6} "
+             f"{'TTFT':>8} {'prefill-bound':>13}")
+    L.append(f"  {'':>6} {'(tok)':>6} {'':>6} {'(ms)':>8} {'ratio':>6} {'(ms)':>8}")
+    L.append("  " + "-" * 60)
+    for mbt in mbt_values:
+        chunk = min(mbt, aggressor_prompt)
+        n_chunks = -(-aggressor_prompt // chunk)  # ceil
+        step_itl, comp, bw, bound = mixed_step_time(
+            n_params, chunk, decode_batch, decode_context,
+            kv_bytes_per_tok, gpu, weight_dtype_bytes)
+        ratio = step_itl / base_itl if base_itl > 0 else float("nan")
+        ttft = n_chunks * step_itl
+        L.append(f"  {mbt:>6} {chunk:>6} {n_chunks:>6} {step_itl*1e3:>8.2f} "
+                 f"{ratio:>6.1f} {ttft*1e3:>8.1f} {bound:>13}")
+    L.append("")
+    L.append("  Read: higher mbt -> bigger ITL spike (worse victim) but fewer chunks")
+    L.append("  (lower TTFT), until chunk >> ridge. Very low mbt -> smooth ITL but")
+    L.append("  TTFT inflates once steps hit the bandwidth floor. The knee of the")
+    L.append("  ITL-vs-TTFT tradeoff sits near the crossover chunk size above.")
+    L.append("  NOTE: roofline floors; Transformers backend inflates absolutes.")
+    L.append("  Validate the RATIOS and the tradeoff SHAPE, not the absolute ms.")
+    return "\n".join(L)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=str, default=None,
                     help="path to a HF config.json (default: built-in SmolLM3-3B)")
-    ap.add_argument("--gpu-memory-gib", type=float, default=40.0,
-                    help="total device memory in GiB (A100-40GB = 40)")
+    ap.add_argument("--gpu-memory-gib", type=float, default=80.0,
+                    help="total device memory in GiB (A100-80GB = 80)")
     ap.add_argument("--util", type=float, default=0.9, help="gpu_memory_utilization")
     ap.add_argument("--weight-gib", type=float, default=None,
                     help="measured weight size from vLLM startup log (overrides estimate)")
@@ -518,6 +614,16 @@ def main() -> None:
                     help="GPU peak bf16 TFLOP/s (A100-40GB dense = 312)")
     ap.add_argument("--peak-bw-tbs", type=float, default=1.555,
                     help="GPU peak HBM bandwidth in TB/s (A100-40GB = 1.555)")
+    ap.add_argument("--interference", action="store_true",
+                    help="print the experiment-#4 prefill/decode interference prediction")
+    ap.add_argument("--decode-batch", type=int, default=32,
+                    help="concurrent decode (victim) sequences sharing the step")
+    ap.add_argument("--decode-context", type=int, default=512,
+                    help="victim decode context length (tokens)")
+    ap.add_argument("--aggressor-prompt", type=int, default=2000,
+                    help="aggressor prefill prompt length (tokens)")
+    ap.add_argument("--mbt-sweep", default="64,128,256,512,1024,2048,8192",
+                    help="max_num_batched_tokens values to sweep")
     args = ap.parse_args()
 
     if args.config:
@@ -552,6 +658,17 @@ def main() -> None:
         print()
         print(render_roofline(arch, gpu, args.roofline_batch, context,
                              prefill_chunk, per_tok, kv_dtype_bytes))
+
+    if args.interference:
+        gpu = GpuRoofline(peak_flops=args.peak_tflops * 1e12,
+                          peak_bandwidth_bytes_s=args.peak_bw_tbs * 1e12)
+        n_params = estimate_param_count(arch)
+        per_tok = kv_bytes_per_token(arch, kv_dtype_bytes)
+        mbt_values = [int(x) for x in args.mbt_sweep.split(",")]
+        print()
+        print(render_interference(arch, gpu, n_params, args.decode_batch,
+                                  args.decode_context, args.aggressor_prompt,
+                                  mbt_values, per_tok, kv_dtype_bytes))
 
 
 if __name__ == "__main__":

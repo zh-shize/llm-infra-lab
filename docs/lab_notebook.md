@@ -111,6 +111,11 @@
   - Run B-1 (10 s burst @ 2μ) recovered in **14 s** — *faster* than the ~27 s predicted with degraded μ. Refined the prediction: short bursts recover at the *healthy* rate; degradation needs *sustained* overload.
   - Run B-2 (20 s burst @ 2μ) then recovered in **46 s** — a 2× burst produced a **3.3× recovery (super-linear)**, confirming the degrading-μ mechanism.
 
+### Session 7 — 2026-07-02 — Phase 3 Inference: prefill/decode interference in co-located vLLM serving
+- **What I set up:** Two co-running streams (decode-heavy victim + prefill-heavy aggressor) on one A100, swept across five mbt values with per-token ITL logging.
+- **What went well:** Predictions held on magnitude, TTFT, and saturation; per-token attribution proved causation; the sweep revealed a richer frequency-vs-magnitude structure than predicted.
+- **What didn't work:** Pooled ITL P99 was the wrong statistic at low mbt (stalls ≈ baseline jitter), so interference looked flat until stalled-fraction and attribution metrics were added.
+
 ---
 
 ## Incidents
@@ -126,6 +131,7 @@ Index of postmortems in `docs/incidents/`:
 - [ ] `0009-KV-cache throughput cliff (and the bandwidth bound that hides it)` - [incident_0009](./incidents/incident_0009.md)
 - [ ] `0010-block_size barely moves the cliff (fragmentation at long sequences)` - [incident_0010](./incidents/incident_0010.md)
 - [ ] `0011-Tail latency, the stability threshold, and why burst recovery is super-linear` - [incident_0011](./incidents/incident_0011.md)
+- [ ] `0012-Prefill stalls decode: interference is a scheduling coupling, and chunked prefill redistributes it` - [incident_0012](./incidents/incident_0012.md)
 
 ## Plots
 Index of figures in `docs/plots/`:

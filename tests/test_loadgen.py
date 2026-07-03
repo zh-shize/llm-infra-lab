@@ -7,10 +7,13 @@ property -- is fully covered here with zero dependencies.
 
 import math
 import sys
+from pathlib import Path
 
 import pytest
 
-from inference.loadgen import loadgen as lg
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "loadgen"))
+
+import loadgen as lg  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +225,33 @@ def test_burst_schedule_request_count_scales_with_rate():
     # the 50-req/s segment should add roughly 10x the arrivals of a 5-req/s one
     added = len(withburst) - len(steady)
     assert added > 5 * len(steady)  # clearly super-linear vs the steady segment
+
+
+def test_tokens_csv_has_one_row_per_gap_with_abs_timestamps(tmp_path):
+    # Two requests: 4 tokens (3 gaps) and 3 tokens (2 gaps) -> 5 gap rows.
+    r1 = lg.RequestResult(req_id=0, scheduled_time=0.0, send_time=0.0,
+                          token_times=[100.0, 100.01, 100.03, 100.10], success=True)
+    r2 = lg.RequestResult(req_id=1, scheduled_time=0.0, send_time=0.0,
+                          token_times=[200.0, 200.02, 200.05], success=True)
+    path = tmp_path / "run_tokens.csv"
+    lg._write_tokens_csv(str(path), [r1, r2], tag="victim")
+    import csv as _csv
+    rows = list(_csv.DictReader(open(path)))
+    assert len(rows) == 5                                  # 3 + 2 gaps
+    # absolute wall-clock timestamp preserved (for cross-process alignment)
+    assert float(rows[0]["t_token"]) == pytest.approx(100.01)
+    # ITL is the gap before this token
+    assert float(rows[2]["itl"]) == pytest.approx(0.07)    # 100.10 - 100.03
+    assert rows[0]["gap_index"] == "1" and rows[0]["tag"] == "victim"
+
+
+def test_tokens_csv_skips_requests_with_under_two_tokens(tmp_path):
+    r = lg.RequestResult(req_id=0, scheduled_time=0.0, send_time=0.0,
+                         token_times=[100.0], success=True)  # 1 token -> 0 gaps
+    path = tmp_path / "run_tokens.csv"
+    lg._write_tokens_csv(str(path), [r], tag="v")
+    import csv as _csv
+    assert list(_csv.DictReader(open(path))) == []
 
 
 if __name__ == "__main__":
