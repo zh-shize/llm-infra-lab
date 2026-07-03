@@ -379,6 +379,32 @@ def _write_requests_csv(path: str, results: list[RequestResult], tag: str) -> No
                         "success": r.success, "error": r.error})
 
 
+def _write_tokens_csv(path: str, results: list[RequestResult], tag: str) -> None:
+    """One row per output-token GAP: the per-token ITL distribution over time.
+
+    Written only on demand (--dump-tokens), because a big open-loop run has
+    millions of gaps. This is what makes prefill/decode interference (#4) and any
+    time-resolved ITL analysis possible: the per-request `tpot` mean in the
+    requests CSV averages a transient stall away, and even the pooled itl_p99 in
+    the summary loses WHEN each stall happened. Here every gap keeps its absolute
+    wall-clock timestamp (`t_token`, a time.time() value), so a victim stream's
+    ITL spikes can be lined up against a *separate* aggressor process's request
+    send-times on the SAME system clock -- the mechanism visual for gate #3.
+
+    Columns: tag, req_id, gap_index (1-based), t_token (abs unix s), itl (s).
+    """
+    cols = ["tag", "req_id", "gap_index", "t_token", "itl"]
+    with open(path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for r in results:
+            tt = r.token_times
+            for i in range(1, len(tt)):
+                w.writerow({"tag": tag, "req_id": r.req_id, "gap_index": i,
+                            "t_token": round(tt[i], 6),
+                            "itl": round(tt[i] - tt[i - 1], 6)})
+
+
 def _print_open_line(s: dict) -> None:
     """One line per open-loop run, foregrounding the tail and the CO validity gate."""
     slip_mean = s.get("slip_mean")
@@ -422,6 +448,10 @@ def main() -> None:
     ap.add_argument("--tag", default="")
     ap.add_argument("--out-prefix", default=None,
                     help="writes <prefix>_summary.csv and <prefix>_requests.csv")
+    ap.add_argument("--dump-tokens", action="store_true",
+                    help="also write <prefix>_tokens.csv (per-token ITL + abs "
+                         "timestamp) for time-resolved interference analysis (#4). "
+                         "Off by default; a big open-loop run has millions of gaps.")
     args = ap.parse_args()
 
     cfg = RunConfig(base_url=args.base_url, endpoint=args.endpoint, model=args.model,
@@ -485,7 +515,12 @@ def main() -> None:
         w.writeheader()
         w.writerows(summaries)
     _write_requests_csv(f"{out_prefix}_requests.csv", all_requests, args.tag)
-    print(f"wrote {out_prefix}_summary.csv and {out_prefix}_requests.csv")
+    msg = f"wrote {out_prefix}_summary.csv and {out_prefix}_requests.csv"
+    if args.dump_tokens:
+        _write_tokens_csv(f"{out_prefix}_tokens.csv", all_requests, args.tag)
+        n_gaps = sum(max(0, len(r.token_times) - 1) for r in all_requests)
+        msg += f" and {out_prefix}_tokens.csv ({n_gaps} token gaps)"
+    print(msg)
 
 
 if __name__ == "__main__":

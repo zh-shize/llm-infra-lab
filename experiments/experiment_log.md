@@ -350,3 +350,122 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - Cost:
   * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  1.88 hour.
   * Total cost: $1.99/hour * 1.88 hour = $3.73
+
+### SERVE-003
+- **Date:** 2026-07-02
+- **Goal:** Measure how prefill/decode interference in co-located vLLM serving depends on the chunked-prefill knob (mbt). (SmolLM3-3B, A100-40GB)
+- **Config:** model HuggingFaceTB/SmolLM3-3B · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 64 · `--max-model-len` 4096 · `--max-num-batched-tokens` 256, 512, 1024, 2048, 8192, dtype bf16 · chunked prefill on
+- **Load profile:** MAX_NUM_BATCHED_TOKENS level(s) 256, 512, 1024, 2048, 8192 · prompt-length distribution 2000 for long prefill, 128 for short prefill· output-length distribution 512 for long decode, 16 for short decode
+- **Command:**:
+  - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --interference \
+    --decode-batch 8 --decode-context 512 --aggressor-prompt 2000 \
+    --weight-gib 5.82 --overhead-gib 2.84`
+  - Validation: So on every run, glance at the scraper: cache_usage should stay well under 100% and preemptions_total at 0. If either fires, drop the victim concurrency or aggressor rate until you're back in the stable regime.
+  -  Gate #1 —  isolated baselines (no interference):
+    - Run 1a — decode-only baseline (victim alone)
+      - `BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+      - `python inference/scrape_metrics.py --tag i4_victim_alone_mns_64 --out i4_victim_alone_mns_64_scrape.csv`
+      - `python inference/loadgen/loadgen.py --mode closed \
+        --concurrency 8 --duration 60 \
+        --prompt-len 128 --output-len 512 --model smollm3-3b \
+        --tag victim_alone_mns_64 --out-prefix i4_victim_alone_mns_64`
+      - -> read itl_p99 : the victim's baseline ITL, no prefill contention
+    - Run 1b — prefill-only baseline (aggressor alone)
+      - `python inference/scrape_metrics.py --tag i4_aggr_alone_mns_64 --out i4_aggr_alone_mns_64_scrape.csv`
+      - python inference/loadgen/loadgen.py --mode open \
+        --rate 2 --duration 60 \
+        --prompt-len 2000 --output-len 16 --model smollm3-3b \
+        --tag aggr_alone_mns_64 --out-prefix i4_aggr_alone_mns_64
+      - -> read ttft_p99 : the aggressor's baseline TTFT, no decode contention
+  - Gate #2 — the tradeoff sweep (View 1, the headline)
+    - Need to run for each MBT in {256, 512, 1024, 2048, 8192}:
+    - Run 2a - mbt=256
+      - `MAX_NUM_BATCHED_TOKENS=256 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+        - Got `Value error, max_num_batched_tokens (256) must be greater than or equal to max_num_seqs (512).`
+        - Update `MAX_NUM_SEQS=64` when launch vLLM for all mbt tests
+      - `MAX_NUM_BATCHED_TOKENS=256 BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+      - `python inference/scrape_metrics.py --tag i4_mbt_256 --out i4_mbt_256_scrape.csv`
+      - pane 3 — victim (start first, runs 60s)
+      - `python inference/loadgen/loadgen.py --mode closed --concurrency 8 --duration 90 \
+        --prompt-len 128 --output-len 512 --model smollm3-3b \
+        --tag victim_mbt_256 --out-prefix i4_victim_mbt_256 --dump-tokens`
+      - pane 4 — aggressor (start ~same time, runs 60s alongside)
+      - `python inference/loadgen/loadgen.py --mode open --rate 2 --duration 90 \
+        --prompt-len 2000 --output-len 16 --model smollm3-3b \
+        --tag aggr_mbt_256 --out-prefix i4_aggr_mbt_256`
+    - Run 2b - mbt=512
+      - `MAX_NUM_BATCHED_TOKENS=512 BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+      - `python inference/scrape_metrics.py --tag i4_mbt_512 --out i4_mbt_512_scrape.csv`
+      - `python inference/loadgen/loadgen.py --mode closed --concurrency 8 --duration 90 \
+        --prompt-len 128 --output-len 512 --model smollm3-3b \
+        --tag victim_mbt_512 --out-prefix i4_victim_mbt_512 --dump-tokens`
+      - pane 4 — aggressor (start ~same time, runs 60s alongside)
+      - `python inference/loadgen/loadgen.py --mode open --rate 2 --duration 90 \
+        --prompt-len 2000 --output-len 16 --model smollm3-3b \
+        --tag aggr_mbt_512 --out-prefix i4_aggr_mbt_512`
+    - Run 2c - mbt=1024
+      - `MAX_NUM_BATCHED_TOKENS=1024 BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+      - `python inference/scrape_metrics.py --tag i4_mbt_1024 --out i4_mbt_1024_scrape.csv`
+      - `python inference/loadgen/loadgen.py --mode closed --concurrency 8 --duration 90 \
+        --prompt-len 128 --output-len 512 --model smollm3-3b \
+        --tag victim_mbt_1024 --out-prefix i4_victim_mbt_1024 --dump-tokens`
+      - pane 4 — aggressor (start ~same time, runs 60s alongside)
+      - `python inference/loadgen/loadgen.py --mode open --rate 2 --duration 90 \
+        --prompt-len 2000 --output-len 16 --model smollm3-3b \
+        --tag aggr_mbt_1024 --out-prefix i4_aggr_mbt_1024`
+    - Run 2d - mbt=2048
+      - `MAX_NUM_BATCHED_TOKENS=2048 BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+      - `python inference/scrape_metrics.py --tag i4_mbt_2048 --out i4_mbt_2048_scrape.csv`
+      - `python inference/loadgen/loadgen.py --mode closed --concurrency 8 --duration 90 \
+        --prompt-len 128 --output-len 512 --model smollm3-3b \
+        --tag victim_mbt_2048 --out-prefix i4_victim_mbt_2048 --dump-tokens`
+      - pane 4 — aggressor (start ~same time, runs 60s alongside)
+      - `python inference/loadgen/loadgen.py --mode open --rate 2 --duration 90 \
+        --prompt-len 2000 --output-len 16 --model smollm3-3b \
+        --tag aggr_mbt_2048 --out-prefix i4_aggr_mbt_2048`
+    - Run 2e - mbt=8192
+      - `MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+      - `python inference/scrape_metrics.py --tag i4_mbt_8192 --out i4_mbt_8192_scrape.csv`
+      - `python inference/loadgen/loadgen.py --mode closed --concurrency 8 --duration 90 \
+        --prompt-len 128 --output-len 512 --model smollm3-3b \
+        --tag victim_mbt_8192 --out-prefix i4_victim_mbt_8192 --dump-tokens`
+      - pane 4 — aggressor (start ~same time, runs 60s alongside)
+      - `python inference/loadgen/loadgen.py --mode open --rate 2 --duration 90 \
+        --prompt-len 2000 --output-len 16 --model smollm3-3b \
+        --tag aggr_mbt_8192 --out-prefix i4_aggr_mbt_8192`
+    - `python inference/evaluation/analyze_interference.py \
+      --victim-tokens i4_victim_mbt_8192_tokens.csv \
+      --aggressor-requests i4_aggr_mbt_8192_requests.csv \
+      --baseline-itl 0.00745`
+  - Gate #3 — the time-resolved interference event (View 2, the mechanism visual)
+    - Fix mbt at 2048 (worst interference, most visible). Run the victim steady, then inject a short aggressor burst partway through, and watch the victim's ITL spike at that instant.
+    - `BLOCK_SIZE=16 MAX_NUM_SEQS=64 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single`
+    - `python inference/scrape_metrics.py --tag i4_victim_event --out i4_victim_event_scrape.csv`
+    - `python inference/loadgen/loadgen.py --mode closed \
+      --concurrency 8 --duration 120 \
+      --prompt-len 128 --output-len 512 --model smollm3-3b \
+      --tag victim_event --out-prefix i4_victim_event --dump-tokens`
+    - pane 4 — WAIT ~40s after victim starts, then inject a short prefill burst
+    - `python inference/loadgen/loadgen.py --mode open \
+      --rate-schedule "10:5" \
+      --prompt-len 2000 --output-len 16 --model smollm3-3b \
+      --tag aggr_event --out-prefix i4_aggr_event`
+- **Metrics:**
+  ```
+  mbt   victim ITL P99   stalled gaps   near-prefill stalled%   aggressor TTFT P99
+  256      22.8 ms          15.6%              67.6%                  411 ms
+  512      22.6 ms           8.8%              29.0%                  195 ms
+  1024      32.6 ms           7.2%              22.9%                  151 ms
+  2048      46.2 ms           5.5%              16.6%                  145 ms
+  8192      46.4 ms           5.7%              16.4%                 ~145 ms*
+  ```
+- **Observations:**
+  - Prefill stalls decode: victim ITL P99 rises 3-6× when a prefill shares its step, clustering causally at prefill arrivals.
+  - Higher mbt → rarer but larger stalls, and lower aggressor TTFT — better for most SLAs.
+  - The knob saturates at prompt length (2048 ≈ 8192); chunk size is the real variable.
+  - Interference is a scheduling coupling (shared steps), not hardware contention.
+- **Incidents spawned:**
+  - incident_0012: Prefill stalls decode: interference is a scheduling coupling, and chunked prefill redistributes it
+- Cost:
+  * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  2.59 hour.
+  * Total cost: $1.99/hour * 2.59 hour = $5.15

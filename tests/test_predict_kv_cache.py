@@ -277,5 +277,49 @@ def test_decode_crossover_exists_for_short_context():
     assert cross is not None and cross > 0
 
 
+# ---------------------------------------------------------------------------
+# Prefill/decode interference (experiment #4) -- step-time model
+# ---------------------------------------------------------------------------
+def test_decode_only_step_is_bandwidth_bound():
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    _, comp, bw, bound = pkc.mixed_step_time(n, 0, 32, 512, kv, pkc.GpuRoofline())
+    assert bound == "bandwidth"      # no prefill -> decode step is bandwidth-bound
+    assert bw > comp
+
+
+def test_big_prefill_makes_step_compute_bound_and_slower():
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    gpu = pkc.GpuRoofline()
+    base, _, _, _ = pkc.mixed_step_time(n, 0, 32, 512, kv, gpu)
+    big, _, _, bound = pkc.mixed_step_time(n, 2000, 32, 512, kv, gpu)
+    assert bound == "compute"        # a 2000-token prefill chunk flips the bound
+    assert big > base * 3            # and the step (== decode ITL) spikes
+
+
+def test_interference_grows_with_chunk_size():
+    # Larger prefill chunk -> longer step -> bigger ITL spike (worse victim).
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    gpu = pkc.GpuRoofline()
+    small, *_ = pkc.mixed_step_time(n, 128, 32, 512, kv, gpu)
+    large, *_ = pkc.mixed_step_time(n, 2000, 32, 512, kv, gpu)
+    assert large > small
+
+
+def test_ridge_crossover_chunk_near_ridge_point():
+    # The TTFT-inflation crossover chunk equals the roofline ridge (~201 tokens).
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    gpu = pkc.GpuRoofline()
+    cross = pkc.ridge_crossover_chunk(n, gpu)
+    assert abs(cross - gpu.ridge_point) < 1.0   # w_bytes=2 makes them equal by construction
+    assert 190 < cross < 210
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
