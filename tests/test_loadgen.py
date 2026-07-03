@@ -7,13 +7,10 @@ property -- is fully covered here with zero dependencies.
 
 import math
 import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "inference" / "loadgen"))
-
-import loadgen as lg  # noqa: E402
+from inference.loadgen import loadgen as lg
 
 
 # ---------------------------------------------------------------------------
