@@ -154,6 +154,86 @@ def make_synthetic_prompt(prompt_len: int, seed: int,
     return [rng.randint(10, vocab_size - 1) for _ in range(prompt_len)]
 
 
+def make_prompt(prompt_len: int, req_seed: int, vocab_size: int = 128256, *,
+                shared_prefix_len: int = 0, prefix_seed: int = 0) -> list[int]:
+    """A prompt of EXACTLY prompt_len token IDs, optionally with a SHARED prefix.
+
+    shared_prefix_len == 0 (default): a fully-distinct random prompt -- byte-for-byte
+    the old make_synthetic_prompt behavior, which DEFEATS prefix caching (the I-1
+    exact-footprint workload; keep this for the cliff/burst/interference runs).
+
+    shared_prefix_len > 0: the first `shared_prefix_len` tokens come from
+    `prefix_seed` -- IDENTICAL across every request, so vLLM's automatic prefix
+    caching can reuse them -- and the remaining `prompt_len - shared_prefix_len`
+    tokens come from `req_seed` -- DISTINCT per request, a genuine cache miss. This
+    is the realistic "shared system prompt + unique user turn" shape the APC
+    intervention (0013 #2) measures. Total length is unchanged, so the KV-footprint
+    math and the 0009-0012 baselines stay comparable.
+
+    Note (block alignment): APC caches at block granularity, so only the shared
+    prefix's WHOLE, block-aligned blocks hit; make shared_prefix_len a multiple of
+    the serve block_size (16/32) for a clean, full-prefix hit. The block straddling
+    the prefix/suffix boundary and everything after it are misses -- as intended.
+    """
+    if shared_prefix_len <= 0:
+        return make_synthetic_prompt(prompt_len, req_seed, vocab_size)
+    shared_prefix_len = min(shared_prefix_len, prompt_len)
+    prefix = make_synthetic_prompt(shared_prefix_len, prefix_seed, vocab_size)
+    suffix_len = prompt_len - shared_prefix_len
+    if suffix_len == 0:
+        return prefix  # fully-shared prompt: every request identical (max cache hit)
+    return prefix + make_synthetic_prompt(suffix_len, req_seed, vocab_size)
+
+
+# ===========================================================================
+# Request classes -- the two-class workload for the queue-policy experiment (#4)
+# ===========================================================================
+# #4 protects a latency-sensitive SHORT class from a heavy LONG class by giving
+# short requests a better vLLM priority. The SAME mixed stream is run twice:
+#   before: FCFS server, --send-priority OFF (priority field omitted -- required,
+#           because vLLM errors on any nonzero priority under fcfs scheduling);
+#   after:  --scheduling-policy priority server, --send-priority ON.
+# vLLM priority: lower value = earlier handling. So short.priority < long.priority.
+@dataclass
+class RequestClass:
+    name: str
+    prompt_len: int
+    output_len: int
+    priority: int = 0      # vLLM: lower = earlier. Sent only when --send-priority is on.
+    weight: float = 1.0    # relative share of arrivals
+
+
+def parse_classes(spec: str) -> list["RequestClass"]:
+    """Parse 'name:prompt:output[:priority[:weight]],...' into RequestClass objects.
+
+    e.g. 'short:128:64:0:0.9,long:2000:512:1:0.1' -> a 90/10 short/long mix where
+    short requests outrank long ones. priority defaults to 0, weight to 1.0.
+    """
+    classes: list[RequestClass] = []
+    for part in spec.split(","):
+        f = [x.strip() for x in part.split(":")]
+        if len(f) < 3 or not f[0]:
+            raise ValueError(f"class '{part}' needs at least name:prompt:output")
+        prio = int(f[3]) if len(f) > 3 and f[3] != "" else 0
+        wt = float(f[4]) if len(f) > 4 and f[4] != "" else 1.0
+        if wt <= 0:
+            raise ValueError(f"class '{f[0]}' weight must be > 0")
+        classes.append(RequestClass(f[0], int(f[1]), int(f[2]), prio, wt))
+    return classes
+
+
+def assign_classes(n: int, classes: list["RequestClass"], seed: int = 0) -> list[int]:
+    """Assign a class index to each of n arrivals by weight (seeded, reproducible).
+
+    The same seed gives the same assignment, so the FCFS 'before' and priority
+    'after' runs see an identical stream -- the scheduling policy is the only variable.
+    """
+    rng = random.Random(seed)
+    idxs = list(range(len(classes)))
+    weights = [c.weight for c in classes]
+    return [rng.choices(idxs, weights=weights, k=1)[0] for _ in range(n)]
+
+
 @dataclass
 class RequestResult:
     req_id: int
@@ -166,6 +246,7 @@ class RequestResult:
     output_tokens: int = 0
     success: bool = False
     error: str = ""
+    req_class: str = ""      # which RequestClass this came from (#4); "" for single-class
 
     @property
     def itls(self) -> list[float]:
@@ -229,11 +310,10 @@ SUMMARY_COLUMNS = list(summarize([], 1.0).keys())
 # ===========================================================================
 # IO layer (aiohttp imported lazily so the pure core needs no dependency)
 # ===========================================================================
-async def _send_one(session, base_url: str, endpoint: str, model: str,
-                    prompt: list[int], output_len: int, ignore_eos: bool,
-                    req_id: int, scheduled_time: float, mode: str,
-                    timeout: float) -> RequestResult:
-    """Fire one streaming request and time every output token."""
+def _build_payload(model: str, prompt: list[int], output_len: int, ignore_eos: bool,
+                   priority: Optional[int] = None) -> dict:
+    """The request body. `priority` is included ONLY when not None -- any nonzero
+    priority errors on an fcfs server, so the fcfs baseline must omit the field."""
     payload = {
         "model": model,
         "prompt": prompt,
@@ -244,9 +324,21 @@ async def _send_one(session, base_url: str, endpoint: str, model: str,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if priority is not None:
+        payload["priority"] = priority
+    return payload
+
+
+async def _send_one(session, base_url: str, endpoint: str, model: str,
+                    prompt: list[int], output_len: int, ignore_eos: bool,
+                    req_id: int, scheduled_time: float, mode: str,
+                    timeout: float, priority: Optional[int] = None,
+                    req_class: str = "") -> RequestResult:
+    """Fire one streaming request and time every output token."""
+    payload = _build_payload(model, prompt, output_len, ignore_eos, priority)
     send_time = time.time()
     res = RequestResult(req_id=req_id, scheduled_time=scheduled_time,
-                        send_time=send_time)
+                        send_time=send_time, req_class=req_class)
     token_times: list[float] = []
     usage_tokens = 0
     try:
@@ -303,8 +395,9 @@ async def run_closed(cfg, concurrency: int) -> tuple[list[RequestResult], float]
             while time.time() < stop_at:
                 rid = counter["id"]; counter["id"] += 1
                 now = time.time()
-                prompt = make_synthetic_prompt(cfg.prompt_len, cfg.seed * 1_000_003 + rid,
-                                               cfg.vocab_size)
+                prompt = make_prompt(cfg.prompt_len, cfg.seed * 1_000_003 + rid,
+                                     cfg.vocab_size, shared_prefix_len=cfg.shared_prefix_len,
+                                     prefix_seed=cfg.prefix_seed)
                 r = await _send_one(session, cfg.base_url, cfg.endpoint, cfg.model,
                                     prompt, cfg.output_len, cfg.ignore_eos, rid,
                                     scheduled_time=now, mode="closed",
@@ -326,8 +419,9 @@ async def run_open(cfg, schedule: list[float]) -> tuple[list[RequestResult], flo
         run_start = time.time()
 
         async def fire(rid: int, scheduled_abs: float):
-            prompt = make_synthetic_prompt(cfg.prompt_len, cfg.seed * 1_000_003 + rid,
-                                           cfg.vocab_size)
+            prompt = make_prompt(cfg.prompt_len, cfg.seed * 1_000_003 + rid,
+                                 cfg.vocab_size, shared_prefix_len=cfg.shared_prefix_len,
+                                 prefix_seed=cfg.prefix_seed)
             r = await _send_one(session, cfg.base_url, cfg.endpoint, cfg.model,
                                 prompt, cfg.output_len, cfg.ignore_eos, rid,
                                 scheduled_time=scheduled_abs, mode="open",
@@ -340,6 +434,45 @@ async def run_open(cfg, schedule: list[float]) -> tuple[list[RequestResult], flo
             if target > now:
                 await asyncio.sleep(target - now)  # the dispatcher waits; workers don't
             tasks.append(asyncio.create_task(fire(rid, target)))
+        await asyncio.gather(*tasks)
+        wall = time.time() - run_start
+    return results, wall
+
+
+async def run_open_mix(cfg, schedule: list[float], classes: list["RequestClass"],
+                       send_priority: bool) -> tuple[list[RequestResult], float]:
+    """Open-loop over a MIXED, multi-class stream (#4 queue-policy workload).
+
+    Same CO-correct dispatch as run_open, but each arrival is assigned a class
+    (by weight, seeded) that sets its prompt/output shape and vLLM priority. The
+    class assignment is seed-derived, so the fcfs 'before' and priority 'after'
+    runs see an identical stream. Priority is transmitted only when send_priority
+    is set (the fcfs run must omit it, or vLLM errors on nonzero priorities)."""
+    import aiohttp
+    results: list[RequestResult] = []
+    tasks: list[asyncio.Task] = []
+    assign = assign_classes(len(schedule), classes, seed=cfg.seed)
+    connector = aiohttp.TCPConnector(limit=0)
+    async with aiohttp.ClientSession(connector=connector) as session:
+        run_start = time.time()
+
+        async def fire(rid: int, scheduled_abs: float, cls: "RequestClass"):
+            prompt = make_prompt(cls.prompt_len, cfg.seed * 1_000_003 + rid,
+                                 cfg.vocab_size, shared_prefix_len=cfg.shared_prefix_len,
+                                 prefix_seed=cfg.prefix_seed)
+            prio = cls.priority if send_priority else None
+            r = await _send_one(session, cfg.base_url, cfg.endpoint, cfg.model,
+                                prompt, cls.output_len, cfg.ignore_eos, rid,
+                                scheduled_time=scheduled_abs, mode="open",
+                                timeout=cfg.timeout, priority=prio, req_class=cls.name)
+            results.append(r)
+
+        for rid, rel_t in enumerate(schedule):
+            target = run_start + rel_t
+            now = time.time()
+            if target > now:
+                await asyncio.sleep(target - now)
+            tasks.append(asyncio.create_task(fire(rid, target, classes[assign[rid]])))
         await asyncio.gather(*tasks)
         wall = time.time() - run_start
     return results, wall
@@ -360,16 +493,18 @@ class RunConfig:
     seed: int
     vocab_size: int
     timeout: float
+    shared_prefix_len: int = 0
+    prefix_seed: int = 0
 
 
 def _write_requests_csv(path: str, results: list[RequestResult], tag: str) -> None:
-    cols = ["tag", "req_id", "scheduled_time", "send_time", "ttft", "e2e",
+    cols = ["tag", "req_class", "req_id", "scheduled_time", "send_time", "ttft", "e2e",
             "tpot", "dispatch_slip", "output_tokens", "success", "error"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
         for r in results:
-            w.writerow({"tag": tag, "req_id": r.req_id,
+            w.writerow({"tag": tag, "req_class": r.req_class, "req_id": r.req_id,
                         "scheduled_time": round(r.scheduled_time, 6),
                         "send_time": round(r.send_time, 6),
                         "ttft": r.ttft, "e2e": r.e2e,
@@ -443,6 +578,13 @@ def main() -> None:
     ap.add_argument("--no-ignore-eos", action="store_true",
                     help="allow early EOS (output length varies; muddies the cliff)")
     ap.add_argument("--vocab-size", type=int, default=128256)
+    ap.add_argument("--shared-prefix-len", type=int, default=0,
+                    help="tokens of SHARED prefix prepended to every request (default 0 = "
+                         "fully-distinct prompts that DEFEAT prefix caching, i.e. the I-1 "
+                         "footprint workload). >0 builds 'shared system prompt + distinct suffix' "
+                         "so APC (0013 #2) has something to reuse; total prompt length is "
+                         "unchanged. Make it a multiple of the serve block_size (16/32) for a "
+                         "clean full-prefix cache hit.")
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tag", default="")
@@ -452,12 +594,38 @@ def main() -> None:
                     help="also write <prefix>_tokens.csv (per-token ITL + abs "
                          "timestamp) for time-resolved interference analysis (#4). "
                          "Off by default; a big open-loop run has millions of gaps.")
+    ap.add_argument("--classes", default=None,
+                    help="#4 queue-policy two-class workload (open mode only): "
+                         "'name:prompt:output[:priority[:weight]],...', e.g. "
+                         "'short:128:64:0:0.9,long:2000:512:1:0.1'. Each arrival is "
+                         "assigned a class by weight (seeded). Uses --rate or --rate-schedule.")
+    ap.add_argument("--send-priority", action="store_true",
+                    help="transmit each class's vLLM priority (for the --scheduling-policy "
+                         "priority run). LEAVE OFF for the fcfs baseline -- vLLM errors on any "
+                         "nonzero priority under fcfs. Same stream either way (seeded).")
     args = ap.parse_args()
+
+    if args.shared_prefix_len < 0:
+        ap.error("--shared-prefix-len must be >= 0")
+    if args.shared_prefix_len > args.prompt_len:
+        ap.error(f"--shared-prefix-len ({args.shared_prefix_len}) exceeds "
+                 f"--prompt-len ({args.prompt_len})")
+    if args.classes and args.mode != "open":
+        ap.error("--classes is open-loop only (queue policy needs a waiting queue); use --mode open")
+    # prefix_seed is CONSTANT within a run so the shared prefix is byte-identical
+    # across all requests; the "-1" keeps it out of the per-request suffix seed
+    # space {seed*1_000_003 + rid : rid >= 0}, so prefix and suffixes never collide.
+    prefix_seed = args.seed * 1_000_003 - 1
 
     cfg = RunConfig(base_url=args.base_url, endpoint=args.endpoint, model=args.model,
                     prompt_len=args.prompt_len, output_len=args.output_len,
                     ignore_eos=not args.no_ignore_eos, duration=args.duration,
-                    seed=args.seed, vocab_size=args.vocab_size, timeout=args.timeout)
+                    seed=args.seed, vocab_size=args.vocab_size, timeout=args.timeout,
+                    shared_prefix_len=args.shared_prefix_len, prefix_seed=prefix_seed)
+    if args.shared_prefix_len > 0:
+        print(f"[shared-prefix] {args.shared_prefix_len} shared + "
+              f"{args.prompt_len - args.shared_prefix_len} distinct tokens/request "
+              f"(APC has reuse; align to block_size for a clean hit; 1st request warms cache)")
     out_prefix = args.out_prefix or f"loadgen_{int(time.time())}"
 
     summaries: list[dict] = []
@@ -477,7 +645,30 @@ def main() -> None:
             print(f"    n_ok={s['n_ok']} tok/s={s['throughput_tok_s']} "
                   f"ttft_p99={s['ttft_p99']} tpot_p99={s['tpot_p99']}")
     else:
-        if args.rate_sweep:
+        if args.classes:
+            classes = parse_classes(args.classes)
+            if args.rate_schedule:
+                segments = [(float(a), float(b)) for a, b in
+                            (seg.split(":") for seg in args.rate_schedule.split(","))]
+                schedule = schedule_from_segments(segments, seed=args.seed)
+            elif args.rate:
+                schedule = poisson_schedule(args.rate, cfg.duration, seed=args.seed)
+            else:
+                ap.error("--classes needs --rate or --rate-schedule (open-loop)")
+            policy = "priority-sent" if args.send_priority else "fcfs-baseline (priority omitted)"
+            print(f"[classes] {len(classes)} classes, {len(schedule)} arrivals, {policy}")
+            results, wall = asyncio.run(run_open_mix(cfg, schedule, classes, args.send_priority))
+            all_requests.extend(results)
+            # Per-class summary rows -- the whole point is short-class tail protection,
+            # which pooled percentiles would hide. Also an ALL row for the aggregate.
+            for c in classes:
+                cres = [r for r in results if r.req_class == c.name]
+                s = summarize(cres, wall, tag=c.name)
+                summaries.append(s)
+                print(f"  [{c.name:>8}] n_ok={s['n_ok']}  req/s={s['throughput_req_s']}  "
+                      f"ttft_p99={s['ttft_p99']}  e2e_p99={s['e2e_p99']}  e2e_p999={s['e2e_p999']}")
+            summaries.append(summarize(results, wall, tag=args.tag or "ALL"))
+        elif args.rate_sweep:
             rates = [float(x) for x in args.rate_sweep.split(",")]
             for rt in rates:
                 tag = args.tag or f"rate{rt}"

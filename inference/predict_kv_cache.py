@@ -286,6 +286,7 @@ def render_report(
     block_sizes: list[int],
     kv_dtype_bytes: int,
     measured_num_blocks: Optional[int],
+    weight_dtype_bytes: int = 2,
 ) -> str:
     per_tok = kv_bytes_per_token(arch, kv_dtype_bytes)
     per_tok_q = kv_bytes_per_token(arch, kv_dtype_bytes, use_query_heads=True)
@@ -301,8 +302,8 @@ def render_report(
                  f"kv_heads={arch.num_kv_heads}  head_dim={arch.head_dim}  "
                  f"GQA group={arch.gqa_group_size}")
     lines.append(f"  estimated params ~{params / 1e9:.2f}B  "
-                 f"(weights ~{_fmt_gib(estimate_weight_bytes(arch, kv_dtype_bytes))} @ "
-                 f"{kv_dtype_bytes}B/elt) -- estimate; override with measured")
+                 f"(weights ~{_fmt_gib(estimate_weight_bytes(arch, weight_dtype_bytes))} @ "
+                 f"{weight_dtype_bytes}B/elt) -- estimate; override with measured")
     lines.append("")
     lines.append("KV cache per token")
     lines.append(f"  CORRECT  (kv_heads={arch.num_kv_heads}):  {per_tok:,} bytes = "
@@ -586,6 +587,143 @@ def render_interference(arch: ModelArch, gpu: GpuRoofline, n_params: int,
     return "\n".join(L)
 
 
+# ===========================================================================
+# Prefix caching (0013 intervention #2) -- two mechanisms
+# ===========================================================================
+# APC reuses the KV of a SHARED prompt prefix across requests. Two distinct wins:
+#   (1) TTFT / prefill: a WARM cache hit skips prefilling the shared prefix, so only
+#       the uncached remainder (prompt_len - cached_tokens) is prefilled. TTFT drops
+#       ~ with the remainder fraction -- but FLOORS at the single-step weight-read
+#       time (the roofline ridge again): once the remainder is below ~ridge tokens,
+#       the prefill step is bandwidth-bound reading the weights, so shrinking it
+#       further buys nothing. So a big shared prefix saves lots of tokens but the
+#       realized TTFT win saturates.
+#   (2) KV capacity: the shared prefix blocks are stored ONCE (ref-counted), so N
+#       concurrent requests cost cached_blocks + N*(blocks_per_seq - cached_blocks)
+#       instead of N*blocks_per_seq -> the cliff moves later.
+# The catch both share -- APC caches at BLOCK granularity, so only WHOLE, block-
+# aligned blocks of the shared prefix hit. The block straddling the prefix/suffix
+# boundary holds distinct suffix tokens -> different hash -> miss. So
+# effective cached tokens = floor(shared_prefix_len / block_size) * block_size;
+# a non-aligned shared_prefix_len wastes up to (block_size - 1) tokens of caching.
+
+
+def cached_prefix_blocks(shared_prefix_len: int, block_size: int) -> int:
+    """Whole, block-aligned blocks of the shared prefix that APC can reuse."""
+    if shared_prefix_len <= 0:
+        return 0
+    return shared_prefix_len // block_size
+
+
+@dataclass
+class PrefixCachePrediction:
+    block_size: int
+    shared_prefix_len: int
+    cached_blocks: int
+    cached_tokens: int            # cached_blocks * block_size (block-aligned)
+    align_waste_tokens: int       # shared_prefix_len - cached_tokens (lost to misalign)
+    prefill_tokens_no_apc: int    # = prompt_len
+    prefill_tokens_apc: int       # = prompt_len - cached_tokens (the uncached remainder)
+    ttft_prefill_s_no_apc: float
+    ttft_prefill_s_apc: float
+    ttft_prefill_ratio: float     # apc / no_apc (lower = better); floors at weight read
+    prefill_bound_apc: str        # "compute" | "bandwidth" (the floor)
+    cliff_no_apc: int
+    cliff_apc: int
+    cliff_gain: float             # cliff_apc / cliff_no_apc
+    binding_apc: str              # "kv_cache_memory" | "max_num_seqs"
+
+
+def predict_prefix_caching(
+    arch: ModelArch, budget: GpuBudget, gpu: GpuRoofline, block_size: int,
+    prompt_len: int, output_len: int, max_num_seqs: int, shared_prefix_len: int,
+    kv_dtype_bytes: int, weight_dtype_bytes: int, n_params: int,
+) -> PrefixCachePrediction:
+    """Predict both APC benefits at one block size, assuming a SINGLE shared prefix
+    held by all concurrent requests (the loadgen --shared-prefix-len workload) and a
+    WARM cache (first request already paid for the prefix)."""
+    base = predict_cliff(arch, budget, block_size, prompt_len, output_len,
+                         max_num_seqs, kv_dtype_bytes)
+    cached_blocks = cached_prefix_blocks(shared_prefix_len, block_size)
+    cached_tokens = cached_blocks * block_size
+    align_waste = max(0, shared_prefix_len - cached_tokens)
+
+    # (1) TTFT / prefill: prefill the uncached remainder instead of the whole prompt.
+    # Single-step model (remainder usually <= one chunk); chunking is second-order.
+    prefill_apc = max(0, prompt_len - cached_tokens)
+    t_no, _, _, _ = mixed_step_time(n_params, prompt_len, 0, 0, 0, gpu, weight_dtype_bytes)
+    t_apc, _, _, bound_apc = mixed_step_time(
+        n_params, max(prefill_apc, 1), 0, 0, 0, gpu, weight_dtype_bytes)
+    ratio = (t_apc / t_no) if t_no > 0 else float("nan")
+
+    # (2) KV capacity: shared prefix blocks stored once; per-request cost drops.
+    unique_blocks = base.blocks_per_seq - cached_blocks
+    if unique_blocks <= 0:
+        n_mem = max_num_seqs  # whole live sequence fits in the shared prefix -> scheduler binds
+    else:
+        n_mem = max((base.num_kv_blocks - cached_blocks) // unique_blocks, 0)
+    if n_mem <= max_num_seqs:
+        cliff_apc, binding_apc = n_mem, "kv_cache_memory"
+    else:
+        cliff_apc, binding_apc = max_num_seqs, "max_num_seqs"
+    cliff_no = base.predicted_cliff_concurrency
+    gain = (cliff_apc / cliff_no) if cliff_no > 0 else float("nan")
+
+    return PrefixCachePrediction(
+        block_size=block_size, shared_prefix_len=shared_prefix_len,
+        cached_blocks=cached_blocks, cached_tokens=cached_tokens,
+        align_waste_tokens=align_waste,
+        prefill_tokens_no_apc=prompt_len, prefill_tokens_apc=prefill_apc,
+        ttft_prefill_s_no_apc=t_no, ttft_prefill_s_apc=t_apc,
+        ttft_prefill_ratio=ratio, prefill_bound_apc=bound_apc,
+        cliff_no_apc=cliff_no, cliff_apc=cliff_apc, cliff_gain=gain,
+        binding_apc=binding_apc,
+    )
+
+
+def render_prefix_caching(arch: ModelArch, budget: GpuBudget, gpu: GpuRoofline,
+                          block_sizes: list[int], prompt_len: int, output_len: int,
+                          max_num_seqs: int, shared_prefix_len: int,
+                          kv_dtype_bytes: int, weight_dtype_bytes: int) -> str:
+    n_params = estimate_param_count(arch)
+    ridge = gpu.ridge_point
+    L: list[str] = []
+    L.append("=" * 78)
+    L.append("PREFIX-CACHING PREDICTION (experiment #2 -- APC on a shared-prefix workload)")
+    L.append("=" * 78)
+    L.append(f"  workload: prompt={prompt_len} (+output={output_len}) tokens/seq, "
+             f"shared_prefix={shared_prefix_len} tokens, max_num_seqs={max_num_seqs}")
+    L.append(f"  assumes: single shared prefix across all concurrent requests, WARM cache")
+    L.append(f"  TTFT floor: prefill goes bandwidth-bound below ~{ridge:.0f} remainder tokens")
+    L.append("")
+    L.append(f"  {'bs':>4} {'cachedTok':>9} {'waste':>6} {'prefillAPC':>10} "
+             f"{'TTFTx':>6} {'bound':>10} {'cliff→':>7} {'cliffAPC':>8} {'gain':>5}  binding")
+    L.append("  " + "-" * 84)
+    for bs in block_sizes:
+        p = predict_prefix_caching(arch, budget, gpu, bs, prompt_len, output_len,
+                                   max_num_seqs, shared_prefix_len, kv_dtype_bytes,
+                                   weight_dtype_bytes, n_params)
+        L.append(f"  {bs:>4} {p.cached_tokens:>9,} {p.align_waste_tokens:>6} "
+                 f"{p.prefill_tokens_apc:>10,} {p.ttft_prefill_ratio:>6.2f} "
+                 f"{p.prefill_bound_apc:>10} {p.cliff_no_apc:>7,} {p.cliff_apc:>8,} "
+                 f"{p.cliff_gain:>5.2f}  {p.binding_apc}")
+    L.append("")
+    L.append("  Read: cachedTok = block-aligned reusable prefix (floor(spl/bs)*bs); 'waste'")
+    L.append("  is the misalignment tax (align spl to bs to zero it). TTFTx<1 is the prefill")
+    L.append("  speedup from skipping the cached prefix -- but it stops falling once 'bound'")
+    L.append("  flips to bandwidth (the weight-read floor). 'gain' is the concurrency-cliff")
+    L.append("  multiplier from storing the shared prefix once.")
+    L.append("")
+    L.append("  Predict-then-measure gates:")
+    L.append("    (a) TTFT: APC-on P50 TTFT / APC-off P50 TTFT  vs  the TTFTx column;")
+    L.append("    (b) cliff: where preemption starts (scrape_metrics) APC-on vs off vs 'gain';")
+    L.append("    both on the SAME shared-prefix workload (same --seed, --shared-prefix-len).")
+    L.append("  NOTE: roofline floors; Transformers backend inflates absolute TTFT (~1.7x),")
+    L.append("  and fixed per-request overhead attenuates the TTFT ratio -- validate the")
+    L.append("  RATIO and the SHAPE (benefit vs shared_prefix_len), not absolute ms.")
+    return "\n".join(L)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -604,6 +742,11 @@ def main() -> None:
     ap.add_argument("--output-len", type=int, default=256)
     ap.add_argument("--max-num-seqs", type=int, default=256)
     ap.add_argument("--kv-dtype", type=str, default="bf16", choices=sorted(DTYPE_BYTES))
+    ap.add_argument("--weight-dtype", type=str, default="bf16", choices=sorted(DTYPE_BYTES),
+                    help="model WEIGHT dtype (default bf16=2B). DECOUPLED from --kv-dtype: an fp8 "
+                         "KV cache does NOT make the weights fp8 -- the weight-read term of a decode "
+                         "step is unchanged by fp8 KV. Only set this to fp8 if the weights themselves "
+                         "are fp8-quantized (not the case for this project's bf16 model).")
     ap.add_argument("--measured-num-blocks", type=int, default=None,
                     help="vLLM's reported '# GPU blocks: N' for gate #1")
     ap.add_argument("--roofline", action="store_true",
@@ -624,6 +767,12 @@ def main() -> None:
                     help="aggressor prefill prompt length (tokens)")
     ap.add_argument("--mbt-sweep", default="64,128,256,512,1024,2048,8192",
                     help="max_num_batched_tokens values to sweep")
+    ap.add_argument("--prefix-caching", action="store_true",
+                    help="print the experiment-#2 prefix-caching (APC) prediction: TTFT/prefill "
+                         "reduction + KV-capacity cliff gain across the --block-size sweep")
+    ap.add_argument("--shared-prefix-len", type=int, default=1024,
+                    help="shared prompt-prefix length for --prefix-caching (match loadgen "
+                         "--shared-prefix-len; align to block_size for a clean hit)")
     args = ap.parse_args()
 
     if args.config:
@@ -633,8 +782,9 @@ def main() -> None:
         arch = ModelArch.smollm3_3b()
 
     kv_dtype_bytes = DTYPE_BYTES[args.kv_dtype]
+    weight_dtype_bytes = DTYPE_BYTES[args.weight_dtype]  # decoupled: fp8 KV != fp8 weights
     weight_bytes = (int(args.weight_gib * GIB) if args.weight_gib is not None
-                    else estimate_weight_bytes(arch, kv_dtype_bytes))
+                    else estimate_weight_bytes(arch, weight_dtype_bytes))
     budget = GpuBudget(
         gpu_memory_total_bytes=int(args.gpu_memory_gib * GIB),
         gpu_memory_utilization=args.util,
@@ -645,7 +795,7 @@ def main() -> None:
 
     print(render_report(arch, budget, args.prompt_len, args.output_len,
                         args.max_num_seqs, block_sizes, kv_dtype_bytes,
-                        args.measured_num_blocks))
+                        args.measured_num_blocks, weight_dtype_bytes))
 
     if args.roofline:
         gpu = GpuRoofline(peak_flops=args.peak_tflops * 1e12,
@@ -657,7 +807,7 @@ def main() -> None:
         prefill_chunk = min(args.prompt_len, 2048)
         print()
         print(render_roofline(arch, gpu, args.roofline_batch, context,
-                             prefill_chunk, per_tok, kv_dtype_bytes))
+                             prefill_chunk, per_tok, weight_dtype_bytes))
 
     if args.interference:
         gpu = GpuRoofline(peak_flops=args.peak_tflops * 1e12,
@@ -668,7 +818,16 @@ def main() -> None:
         print()
         print(render_interference(arch, gpu, n_params, args.decode_batch,
                                   args.decode_context, args.aggressor_prompt,
-                                  mbt_values, per_tok, kv_dtype_bytes))
+                                  mbt_values, per_tok, weight_dtype_bytes))
+
+    if args.prefix_caching:
+        gpu = GpuRoofline(peak_flops=args.peak_tflops * 1e12,
+                          peak_bandwidth_bytes_s=args.peak_bw_tbs * 1e12)
+        print()
+        print(render_prefix_caching(arch, budget, gpu, block_sizes, args.prompt_len,
+                                    args.output_len, args.max_num_seqs,
+                                    args.shared_prefix_len, kv_dtype_bytes,
+                                    weight_dtype_bytes))
 
 
 if __name__ == "__main__":

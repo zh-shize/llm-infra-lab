@@ -43,8 +43,9 @@ llm-infra-lab/
 │   └── evaluation/                  # scripts to analyze performance test results.
 ├── inference/
 │   ├── loadgen/loadgen.py           # async load generator: streaming TTFT/ITL/TPOT, open & closed loop
-│   ├── profile_prefill_decode.py    # vLLM kernel timeline: prefill vs decode, PagedAttention cost
-│   └── nginx/upstream.conf          # multi-instance LB for the tail-at-scale experiment
+│   ├── predict_kv_cache.py          # Analytical KV-cache and throughput-cliff predictor for vLLM serving
+│   ├── scrape_metrics.py            # Scrape vLLM's Prometheus /metrics endpoint into a CSV during a load test.
+│   └── evaluation/                  # scripts to analyze inference performance test results.
 ├── infra/
 │   └── observability/               # docker-compose: dcgm-exporter + Prometheus + Grafana
 ├── experiments/

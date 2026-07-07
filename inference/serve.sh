@@ -49,6 +49,15 @@ MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-}"
 
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}" # 'auto' -> bf16 (2B/token, the 72 KiB
                                          # number). 'fp8' halves it; a separate run.
+# --- 0013 optimization knobs. Both default to UNSET -> no flag -> engine default,
+# so every 0009-0012 command reproduces byte-identically. Set them only for 0013. ---
+PREFIX_CACHING="${PREFIX_CACHING:-}"     # #2: ''->engine default (V1: ON). on|off ->
+                                         # explicit --enable/--no-enable-prefix-caching.
+                                         # APC-off is the "before" baseline for #2.
+SCHEDULING_POLICY="${SCHEDULING_POLICY:-}" # #4 stretch: ''->engine default (fcfs).
+                                         # fcfs|priority. NOTE: 'priority' only bites
+                                         # if the client sends per-request priority
+                                         # (a separate loadgen change, not yet built).
 SEED="${SEED:-0}"                        # reproducibility; record it in the ledger
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
@@ -75,6 +84,7 @@ preflight() {
   echo "model=$MODEL  max_model_len=$MAX_MODEL_LEN  util=$GPU_UTIL"
   echo "block_size=$BLOCK_SIZE  max_num_seqs=$MAX_NUM_SEQS  kv_cache_dtype=$KV_CACHE_DTYPE"
   echo "max_num_batched_tokens=${MAX_NUM_BATCHED_TOKENS:-<engine default>}  seed=$SEED"
+  echo "prefix_caching=${PREFIX_CACHING:-<engine default>}  scheduling_policy=${SCHEDULING_POLICY:-<engine default>}"
   python -c "import vllm; print('vllm', vllm.__version__)" 2>/dev/null \
     || echo "WARN: could not import vllm to read version"
   command -v nvidia-smi >/dev/null && \
@@ -103,6 +113,18 @@ common_args() {
   )
   if [[ -n "$MAX_NUM_BATCHED_TOKENS" ]]; then
     args+=(--max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS")
+  fi
+  # #2 prefix caching: APC is default-ON in V1, so the useful toggle is OFF for the
+  # "before" baseline. Unset -> no flag (engine default; keeps 0009-0012 identical).
+  case "$PREFIX_CACHING" in
+    on)         args+=(--enable-prefix-caching) ;;
+    off)        args+=(--no-enable-prefix-caching) ;;
+    ""|default) : ;;  # engine default (V1: on)
+    *) echo "WARN: PREFIX_CACHING='$PREFIX_CACHING' unrecognized (use on|off); ignoring" >&2 ;;
+  esac
+  # #4 scheduling policy: fcfs (engine default) or priority. Unset -> no flag.
+  if [[ -n "$SCHEDULING_POLICY" ]]; then
+    args+=(--scheduling-policy "$SCHEDULING_POLICY")
   fi
   printf '%s\n' "${args[@]}"
 }
