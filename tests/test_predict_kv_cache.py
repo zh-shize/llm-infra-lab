@@ -321,5 +321,170 @@ def test_ridge_crossover_chunk_near_ridge_point():
     assert 190 < cross < 210
 
 
+# ---------------------------------------------------------------------------
+# Weight/KV dtype decoupling -- regression for the fp8 conflation bug
+# ---------------------------------------------------------------------------
+# Bug (pre-fix): main() passed the KV dtype in as the WEIGHT dtype too, so
+# `--kv-dtype fp8` silently treated the model WEIGHTS as fp8 (1 B/param) as well.
+# fp8 KV cache does NOT change the weight dtype -- the weight-read term of a
+# decode step is unchanged by fp8 KV. At 0011's mu operating point (B=64,
+# C=2250) this turned the correct ~1.46x decode-step speedup into a 2.0x
+# over-credit. Latent until now only because every 0009-0012 run used bf16 KV
+# (=2=weight bytes), so the two dtypes coincided.
+_GPU = pkc.GpuRoofline(peak_flops=312e12, peak_bandwidth_bytes_s=1.555e12)
+_MU_B, _MU_C = 64, 2250   # 0011 mu operating point: concurrency, peak context
+
+
+def _decode_bw_bytes(n, batch, context, kv_bytes, w_bytes_per_param):
+    return n * w_bytes_per_param + batch * context * kv_bytes
+
+
+def test_fp8_kv_anchor_is_36_kib():
+    arch = pkc.ModelArch.smollm3_3b()
+    assert pkc.kv_bytes_per_token(arch, 1) == 36_864          # fp8 = 36 KiB
+    assert pkc.kv_bytes_per_token(arch, 1) * 2 == pkc.kv_bytes_per_token(arch, 2)
+
+
+def test_decode_step_bandwidth_bound_at_mu_point():
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv = pkc.kv_bytes_per_token(arch, 2)
+    _, comp, bw, bound = pkc.mixed_step_time(n, 0, _MU_B, _MU_C, kv, _GPU,
+                                             weight_dtype_bytes=2)
+    assert bound == "bandwidth" and bw > comp
+
+
+def test_fp8_kv_decode_speedup_is_bandwidth_ratio_not_2x():
+    # weights held bf16 (the FIX): speedup == bandwidth-bytes ratio ~1.46x.
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv_bf16 = pkc.kv_bytes_per_token(arch, 2)
+    kv_fp8 = pkc.kv_bytes_per_token(arch, 1)
+    step_bf16, *_ = pkc.mixed_step_time(n, 0, _MU_B, _MU_C, kv_bf16, _GPU, weight_dtype_bytes=2)
+    step_fp8, *_ = pkc.mixed_step_time(n, 0, _MU_B, _MU_C, kv_fp8, _GPU, weight_dtype_bytes=2)
+    ratio = step_bf16 / step_fp8
+    expected = (_decode_bw_bytes(n, _MU_B, _MU_C, kv_bf16, 2)
+                / _decode_bw_bytes(n, _MU_B, _MU_C, kv_fp8, 2))
+    assert ratio == pytest.approx(expected, rel=1e-9)
+    assert 1.44 < ratio < 1.48        # ~1.46 at this operating point
+    assert ratio < 1.9                # decisively NOT the 2.0x the bug produced
+
+
+def test_buggy_weights_also_fp8_path_would_be_exactly_2x():
+    # Documents the bug: halving the fixed weight term too gives exactly 2.0x.
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    kv_bf16 = pkc.kv_bytes_per_token(arch, 2)
+    kv_fp8 = pkc.kv_bytes_per_token(arch, 1)
+    step_bf16, *_ = pkc.mixed_step_time(n, 0, _MU_B, _MU_C, kv_bf16, _GPU, weight_dtype_bytes=2)
+    step_fp8_buggy, *_ = pkc.mixed_step_time(n, 0, _MU_B, _MU_C, kv_fp8, _GPU, weight_dtype_bytes=1)
+    assert step_bf16 / step_fp8_buggy == pytest.approx(2.0, rel=1e-9)
+
+
+def _run_main(argv):
+    old = sys.argv
+    sys.argv = ["predict_kv_cache.py"] + argv
+    try:
+        pkc.main()
+    finally:
+        sys.argv = old
+
+
+def test_cli_fp8_kv_keeps_bf16_weights(capsys):
+    _run_main(["--kv-dtype", "fp8", "--roofline"])
+    out = capsys.readouterr().out
+    assert "36 KiB/token KV" in out      # KV correctly fp8
+    assert "2B weights" in out           # weights correctly bf16 (NOT fp8)
+    assert "1B weights" not in out
+    assert "@ 2B/elt" in out
+    assert "@ 1B/elt" not in out
+
+
+def test_cli_default_bf16_unchanged(capsys):
+    _run_main(["--roofline"])
+    out = capsys.readouterr().out
+    assert "2B weights" in out and "72 KiB/token KV" in out
+
+
+def test_cli_explicit_fp8_weight_dtype_escape_hatch(capsys):
+    # --weight-dtype fp8 is the intentional way to model fp8 WEIGHTS (not our case).
+    _run_main(["--kv-dtype", "fp8", "--weight-dtype", "fp8", "--roofline"])
+    out = capsys.readouterr().out
+    assert "1B weights" in out and "@ 1B/elt" in out
+
+
+
+# ---------------------------------------------------------------------------
+# Prefix caching (experiment #2) -- block-aligned reuse, TTFT floor, cliff gain
+# ---------------------------------------------------------------------------
+def test_cached_prefix_blocks_is_block_aligned_floor():
+    assert pkc.cached_prefix_blocks(1536, 16) == 96
+    assert pkc.cached_prefix_blocks(1500, 16) == 93     # floor -> 93*16 = 1488 cached
+    assert pkc.cached_prefix_blocks(10, 16) == 0        # sub-block prefix caches nothing
+    assert pkc.cached_prefix_blocks(0, 16) == 0
+
+
+def _pc(shared, bs=16, prompt=2000, output=250, mns=512, budget=None):
+    arch = pkc.ModelArch.smollm3_3b()
+    n = pkc.estimate_param_count(arch)
+    b = budget if budget is not None else _budget(60)
+    return pkc.predict_prefix_caching(arch, b, _GPU, bs, prompt, output, mns,
+                                      shared, kv_dtype_bytes=2, weight_dtype_bytes=2,
+                                      n_params=n)
+
+
+def test_prefix_caching_zero_prefix_is_no_op():
+    p = _pc(shared=0)
+    assert p.cached_tokens == 0
+    assert p.ttft_prefill_ratio == pytest.approx(1.0)
+    assert p.cliff_apc == p.cliff_no_apc
+    assert p.cliff_gain == pytest.approx(1.0)
+
+
+def test_prefix_caching_alignment_waste():
+    assert _pc(shared=1536).align_waste_tokens == 0     # 1536 = 96*16, aligned
+    p = _pc(shared=1500)
+    assert p.cached_tokens == 1488 and p.align_waste_tokens == 12
+
+
+def test_prefix_caching_ttft_ratio_is_remainder_frac_when_compute_bound():
+    p = _pc(shared=1536)                    # remainder 464 >= ridge ~201 -> compute-bound
+    assert p.prefill_bound_apc == "compute"
+    assert p.prefill_tokens_apc == 464
+    assert p.ttft_prefill_ratio == pytest.approx(464 / 2000, rel=1e-4)
+
+
+def test_prefix_caching_ttft_floors_at_weight_read():
+    p = _pc(shared=1984)                    # remainder 16 < ridge -> bandwidth-floored
+    assert p.prefill_bound_apc == "bandwidth"
+    assert p.ttft_prefill_ratio > (16 / 2000) * 5   # floored: far above the token fraction
+
+
+def test_prefix_caching_cliff_gain_ge_one_and_monotonic():
+    g0 = _pc(shared=0, mns=100_000).cliff_gain
+    g1 = _pc(shared=512, mns=100_000).cliff_gain
+    g2 = _pc(shared=1536, mns=100_000).cliff_gain
+    assert g0 == pytest.approx(1.0)
+    assert g2 >= g1 >= g0                    # bigger shared prefix -> bigger cliff gain
+
+
+def test_prefix_caching_cliff_formula_matches_shared_once_accounting():
+    arch = pkc.ModelArch.smollm3_3b()
+    budget = _budget(60)
+    base = pkc.predict_cliff(arch, budget, 16, 2000, 250, 100_000, kv_dtype_bytes=2)
+    cached = pkc.cached_prefix_blocks(1536, 16)
+    unique = base.blocks_per_seq - cached
+    expected = (base.num_kv_blocks - cached) // unique   # shared blocks stored once
+    p = _pc(shared=1536, mns=100_000)        # high mns so memory binds
+    assert p.binding_apc == "kv_cache_memory"
+    assert p.cliff_apc == expected
+
+
+def test_prefix_caching_binding_flips_to_scheduler_when_memory_would_exceed_mns():
+    p = _pc(shared=1536, mns=512)            # memory cliff would exceed 512
+    assert p.binding_apc == "max_num_seqs"
+    assert p.cliff_apc == 512
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

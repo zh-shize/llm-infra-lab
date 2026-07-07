@@ -134,6 +134,67 @@ def test_prompts_distinct_across_requests():
 
 
 # ---------------------------------------------------------------------------
+# Shared-prefix workload (make_prompt) -- the APC intervention (#2) workload
+# ---------------------------------------------------------------------------
+# shared_prefix_len=0 must stay byte-identical to the old fully-distinct prompt
+# (so the cliff/burst/interference runs are unchanged); >0 gives an identical
+# prefix across requests (APC reuse) + a distinct suffix (a real miss).
+def test_make_prompt_zero_prefix_is_identical_to_distinct_prompt():
+    for seed in (0, 1, 42):
+        old = lg.make_synthetic_prompt(2048, seed, 128256)
+        new = lg.make_prompt(2048, seed, 128256, shared_prefix_len=0, prefix_seed=-1)
+        assert new == old
+
+
+def test_make_prompt_length_is_always_prompt_len():
+    for spl in (0, 1, 16, 512, 2047, 2048):
+        p = lg.make_prompt(2048, req_seed=7, vocab_size=128256,
+                           shared_prefix_len=spl, prefix_seed=-1)
+        assert len(p) == 2048
+
+
+def test_make_prompt_shared_prefix_identical_suffix_distinct():
+    k = 512
+    a = lg.make_prompt(2048, req_seed=100, shared_prefix_len=k, prefix_seed=-1)
+    b = lg.make_prompt(2048, req_seed=999, shared_prefix_len=k, prefix_seed=-1)
+    assert a[:k] == b[:k]          # shared prefix reused -> APC hit
+    assert a[k:] != b[k:]          # distinct suffix -> genuine miss
+
+
+def test_make_prompt_prefix_equals_standalone_from_prefix_seed():
+    k, pseed = 512, -1
+    p = lg.make_prompt(2048, req_seed=5, shared_prefix_len=k, prefix_seed=pseed)
+    assert p[:k] == lg.make_synthetic_prompt(k, pseed, 128256)
+
+
+def test_make_prompt_prefix_depends_on_prefix_seed():
+    k = 256
+    a = lg.make_prompt(1024, req_seed=5, shared_prefix_len=k, prefix_seed=-1)
+    b = lg.make_prompt(1024, req_seed=5, shared_prefix_len=k, prefix_seed=-2)
+    assert a[:k] != b[:k]          # different shared prompt -> different cache entry
+
+
+def test_make_prompt_full_prefix_makes_requests_identical():
+    # shared_prefix_len == prompt_len: every request identical (max cache hit).
+    a = lg.make_prompt(1024, req_seed=1, shared_prefix_len=1024, prefix_seed=-1)
+    b = lg.make_prompt(1024, req_seed=2, shared_prefix_len=1024, prefix_seed=-1)
+    assert a == b and len(a) == 1024
+
+
+def test_make_prompt_token_ids_in_valid_range():
+    p = lg.make_prompt(2048, req_seed=3, shared_prefix_len=512, prefix_seed=-1)
+    assert all(10 <= t < 128256 for t in p)
+
+
+def test_prefix_seed_never_collides_with_suffix_seed_space():
+    # main() uses prefix_seed = seed*1_000_003 - 1, below every per-request suffix
+    # seed (seed*1_000_003 + rid, rid>=0), so prefix and suffix tokens can't coincide.
+    for seed in (0, 1, 7):
+        prefix_seed = seed * 1_000_003 - 1
+        assert all(prefix_seed != seed * 1_000_003 + rid for rid in range(2000))
+
+
+# ---------------------------------------------------------------------------
 # summarize
 # ---------------------------------------------------------------------------
 def _mk(req_id, ttft, e2e, token_times, ok=True, slip=0.0, out=None):
@@ -249,6 +310,55 @@ def test_tokens_csv_skips_requests_with_under_two_tokens(tmp_path):
     lg._write_tokens_csv(str(path), [r], tag="v")
     import csv as _csv
     assert list(_csv.DictReader(open(path))) == []
+
+
+# ---------------------------------------------------------------------------
+# Two-class workload + per-request priority (queue-policy experiment #4)
+# ---------------------------------------------------------------------------
+def test_parse_classes_full_and_defaults():
+    cs = lg.parse_classes("short:128:64:0:0.9,long:2000:512:1:0.1")
+    assert [(c.name, c.prompt_len, c.output_len, c.priority, c.weight) for c in cs] == \
+        [("short", 128, 64, 0, 0.9), ("long", 2000, 512, 1, 0.1)]
+    d = lg.parse_classes("q:100:50")[0]                 # priority/weight optional
+    assert d.priority == 0 and d.weight == 1.0
+
+
+def test_parse_classes_rejects_bad_specs():
+    with pytest.raises(ValueError):
+        lg.parse_classes("short:128")                   # missing output
+    with pytest.raises(ValueError):
+        lg.parse_classes("short:128:64:0:0")            # weight must be > 0
+
+
+def test_assign_classes_reproducible_and_weighted():
+    cs = lg.parse_classes("short:128:64:0:0.9,long:2000:512:1:0.1")
+    a = lg.assign_classes(10_000, cs, seed=0)
+    b = lg.assign_classes(10_000, cs, seed=0)
+    assert a == b                                        # same seed -> identical stream
+    frac_long = sum(1 for i in a if i == 1) / len(a)
+    assert 0.05 < frac_long < 0.15                       # ~ weight 0.1
+
+
+def test_build_payload_omits_priority_by_default():
+    # fcfs baseline: priority MUST be absent (vLLM errors on nonzero priority under fcfs).
+    pl = lg._build_payload("m", [1, 2, 3], output_len=64, ignore_eos=True, priority=None)
+    assert "priority" not in pl
+    assert pl["max_tokens"] == 64 and pl["min_tokens"] == 64 and pl["ignore_eos"] is True
+
+
+def test_build_payload_includes_priority_when_set():
+    assert lg._build_payload("m", [1], 8, True, priority=1)["priority"] == 1
+    assert lg._build_payload("m", [1], 8, True, priority=0)["priority"] == 0   # 0 is explicit
+
+
+def test_requests_csv_includes_req_class(tmp_path):
+    r = lg.RequestResult(req_id=0, scheduled_time=0.0, send_time=0.0,
+                         token_times=[1.0, 1.1], success=True, req_class="short")
+    path = tmp_path / "r.csv"
+    lg._write_requests_csv(str(path), [r], tag="t")
+    import csv as _csv
+    rows = list(_csv.DictReader(open(path)))
+    assert "req_class" in rows[0] and rows[0]["req_class"] == "short"
 
 
 if __name__ == "__main__":
