@@ -116,6 +116,14 @@
 - **What went well:** Predictions held on magnitude, TTFT, and saturation; per-token attribution proved causation; the sweep revealed a richer frequency-vs-magnitude structure than predicted.
 - **What didn't work:** Pooled ITL P99 was the wrong statistic at low mbt (stalls ≈ baseline jitter), so interference looked flat until stalled-fraction and attribution metrics were added.
 
+### Session 8 — 2026-07-06 — Phase 3 Inference: vLLM serving optimization campaign
+- **What I set up:** A/B tests for tuning dtype (bf16/fp8), prefix_caching (on/off), scheduling policy (FCFS/priority) to optimize the vLLM serving using predict-then-measure approach.
+- **Optimization Campain Results: ** check [vllm_serving_optimization_campaign_results.md](./vllm_serving_optimization_campaign_results.md)
+- **What didn't work:**
+  1. For fp8 KV cache experiments, since I ran the experiment on A100 GPU, it has no native fp8: FlashInfer dequantizes fp8→bf16 in-kernel before the attention math. 1) the halved HBM read does not translate into a shorter step, so **μ is unchanged**; 2) I have to rerun the bf16 baseline under `VLLM_ATTENTION_BACKEND=FLASHINFER`.
+  2. For fp8, the capacity doubling is real but masked by `mbt`.
+  3. For scheduling policy experiments, need to increase the rate (8->16) to overload the queue, so that diferent policies' performance can be presented.
+
 ---
 
 ## Incidents
@@ -132,6 +140,9 @@ Index of postmortems in `docs/incidents/`:
 - [ ] `0010-block_size barely moves the cliff (fragmentation at long sequences)` - [incident_0010](./incidents/incident_0010.md)
 - [ ] `0011-Tail latency, the stability threshold, and why burst recovery is super-linear` - [incident_0011](./incidents/incident_0011.md)
 - [ ] `0012-Prefill stalls decode: interference is a scheduling coupling, and chunked prefill redistributes it` - [incident_0012](./incidents/incident_0012.md)
+- [ ] `0013-fp8 KV cache: the bandwidth win Ampere emulates away, and the capacity win a second knob hides` - [incident_0013](./incidents/incident_0013.md)
+- [ ] `0014-Prefix caching: eliminating redundant prefill wins on three axes, and where the TTFT benefit floors` - [incident_0014](./incidents/incident_0014.md)
+- [ ] `0015-Head-of-line blocking: FCFS is class-blind, and priority scheduling redistributes the tail` - [incident_0015](./incidents/incident_0015.md)
 
 ## Plots
 Index of figures in `docs/plots/`:

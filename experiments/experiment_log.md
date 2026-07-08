@@ -469,3 +469,136 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - Cost:
   * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  2.59 hour.
   * Total cost: $1.99/hour * 2.59 hour = $5.15
+
+
+### SERVE-004
+- **Date:** 2026-07-06
+- **Goal:** vLLM serving optimization campaign on dtype/prefix_caching/scheduling_policy. (SmolLM3-3B, A100-40GB)
+- **Config:** model HuggingFaceTB/SmolLM3-3B · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 512 · `--max-model-len` 4096 · `--max-num-batched-tokens` 2048/8192, dtype bf16/fp8 · chunked prefill on/off (check detailed commands)
+- **Load profile:** MAX_NUM_BATCHED_TOKENS level(s) 2048, 8192 · prompt-length distribution 2000 for long prefill, 128 for short prefill· output-length distribution 512 for long decode, 64 for short decode
+- **Command:**:
+  - `export CELL="BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9"`
+  - `grep -iE '# ?GPU blocks|KV cache' serve_logs/*.log`
+  - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 \
+    --prompt-len 2000 --output-len 250 --max-num-seqs 512 --block-size 16 \
+    --weight-gib 5.82 --overhead-gib 2.84 --measured-num-blocks 24882`
+  - Baseline run (already tested before, but if rerun):
+    - `eval "$CELL ./inference/serve.sh single"`
+    - `python inference/scrape_metrics.py --tag mu_bf16 --out mu_bf16_scrape.csv --duration 140`
+    - `python inference/loadgen/loadgen.py --mode closed --concurrency 64 --duration 120 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b --tag mu_bf16 --out-prefix mu_bf16`
+      - -> read: throughput_req_s in mu_bf16_summary.csv  (expect ~7.18)
+    - `eval "VLLM_ATTENTION_BACKEND=FLASHINFER $CELL ./inference/serve.sh single"` (Found fp8 does not support FLASH_ATTN, so run bf16 basedline use FLASHINFER too)
+    - `python inference/scrape_metrics.py --tag mu_bf16_fi --out mu_bf16_fi_scrape.csv --duration 140`
+    - `python inference/loadgen/loadgen.py --mode closed --concurrency 64 --duration 120 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b --tag mu_bf16_fi --out-prefix mu_bf16_fi`
+  - #1 — fp8 KV cache (headline experiment; A100 outcome uncertain)
+    - Motivation: 0011's μ is decode-bandwidth-bound. fp8 halves only the KV read term (72→36 KiB/token).
+    - Prediction:
+      - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
+      --prompt-len 2000 --output-len 250 --max-num-seqs 512 --kv-dtype fp8 --weight-gib 5.82 --overhead-gib 2.84 --roofline --roofline-batch 64`
+      - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
+      --prompt-len 2000 --output-len 250 --max-num-seqs 512 --kv-dtype bf16 --weight-gib 5.82 --overhead-gib 2.84 --roofline --roofline-batch 64`
+    - fp8 run:
+      - `eval "KV_CACHE_DTYPE=fp8 VLLM_ATTENTION_BACKEND=FLASHINFER $CELL ./inference/serve.sh single"`
+        - Check the log for kv_cache_dtype=fp8 and the chosen attn backend
+        - `grep -iE 'kv.?cache.?dtype|fp8|attention backend|# ?GPU blocks' serve_logs/*fp8*.log`
+          - GATE #1: fp8 halves KV/token -> #blocks should ~DOUBLE vs bf16.
+      - `python inference/scrape_metrics.py --tag mu_fp8 --out mu_fp8_scrape.csv --duration 140`
+      - `python inference/loadgen/loadgen.py --mode closed --concurrency 64 --duration 120 \
+        --prompt-len 2000 --output-len 250 --model smollm3-3b --tag mu_fp8 --out-prefix mu_fp8`
+    - fp8 cliff runs:
+      - bf16 (FlashInfer) run:
+        - `eval "VLLM_ATTENTION_BACKEND=FLASHINFER $CELL ./inference/serve.sh single"`
+        - `python inference/scrape_metrics.py --tag cliff_bf16_fi --out cliff_bf16_fi_scrape.csv --duration 500`
+        - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,192,256,320,384,448,512 \
+          --duration 60 --prompt-len 2000 --output-len 250 --model smollm3-3b \
+          --tag cliff_bf16_fi --out-prefix cliff_bf16_fi`
+      - fp8 (FlashInfer) run:
+        - `eval "KV_CACHE_DTYPE=fp8 VLLM_ATTENTION_BACKEND=FLASHINFER $CELL ./inference/serve.sh single"`
+        - `python inference/scrape_metrics.py --tag cliff_fp8 --out cliff_fp8_scrape.csv --duration 500`
+        - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,192,256,320,384,448,512 \
+          --duration 60 --prompt-len 2000 --output-len 250 --model smollm3-3b \
+          --tag cliff_fp8 --out-prefix cliff_fp8`
+      - fp8 (FlashInfer) mbt=8192 run:
+        - `eval "KV_CACHE_DTYPE=fp8 VLLM_ATTENTION_BACKEND=FLASHINFER MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single"`
+        - `python inference/scrape_metrics.py --tag cliff_fp8_mbt8192 --out cliff_fp8_mbt8192_scrape.csv`
+        - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,192,256,320,384,448,512 \
+          --duration 60 --prompt-len 2000 --output-len 250 --model smollm3-3b \
+          --tag cliff_fp8_mbt8192 --out-prefix cliff_fp8_mbt8192`
+  - #2 — Prefix caching / APC (the clean-win anchor)
+    - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
+      --prompt-len 2000 --output-len 250 --max-num-seqs 512 --weight-gib 5.82 --overhead-gib 2.84 --shared-prefix-len 1984 --prefix-caching`
+    - `SPLS="512 1024 1536 1984"`
+    - Run 2-1 (APC off):
+      - `eval "PREFIX_CACHING=off $CELL ./inference/serve.sh single"`
+      - `for SPL in $SPLS; do
+          python inference/loadgen/loadgen.py --mode open --rate 4 --duration 90 \
+          --prompt-len 2000 --output-len 250 --shared-prefix-len $SPL --seed 0 \
+          --model smollm3-3b --tag apc_off_spl$SPL --out-prefix apc_off_spl$SPL
+        done`
+    - Run 2-2 (APC On):
+      - `eval "PREFIX_CACHING=on $CELL ./inference/serve.sh single"`
+      - `for SPL in $SPLS; do
+          python inference/loadgen/loadgen.py --mode open --rate 4 --duration 90 \
+          --prompt-len 2000 --output-len 250 --shared-prefix-len $SPL --seed 0 \
+          --model smollm3-3b --tag apc_on_spl$SPL --out-prefix apc_on_spl$SPL
+        done`
+    - Run Cliff gain (concurrency ramp, APC off vs on, scrape for preemption onset)
+      - Run 2-3:
+       - `eval "PREFIX_CACHING=off MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single"`
+        - `python inference/scrape_metrics.py --tag apc_off_ramp --out apc_off_ramp_scrape.csv`
+        - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 --duration 60 \
+          --prompt-len 2000 --output-len 250 --shared-prefix-len 1536 --seed 0 \
+          --model smollm3-3b --tag apc_off_ramp --out-prefix apc_off_ramp`
+      - Run 2-4:
+        - `eval "PREFIX_CACHING=on MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single"`
+        - `python inference/scrape_metrics.py --tag apc_on_ramp --out apc_on_ramp_scrape.csv`
+        - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 --duration 60 \
+          --prompt-len 2000 --output-len 250 --shared-prefix-len 1536 --seed 0 \
+          --model smollm3-3b --tag apc_on_ramp --out-prefix apc_on_ramp`
+  - #3 — mbt tuned to an SLA (Refer [incident_0012.md](../docs/incidents/incident_0012.md))
+  - #4 — Queue policy: FCFS vs priority (stretch)
+    - Same seeded two-class stream, run twice. FCFS must NOT send priority (vLLM errors on nonzero priority under FCFS); priority run sends it. Keep n=1 (loadgen default) — priority + n>1 crashes some 0.11.x builds.
+    - `CLS='short:128:64:0:0.9,long:2000:512:1:0.1'`
+    - Run 4-1:
+      - `eval "SCHEDULING_POLICY=fcfs $CELL ./inference/serve.sh single"`
+      - `python inference/scrape_metrics.py --tag q_fcfs --out q_fcfs_scrape.csv --duration 140`
+      - `python inference/loadgen/loadgen.py --mode open --rate 16 --duration 120 --seed 0 \
+        --classes "$CLS" --model smollm3-3b --tag q_fcfs --out-prefix q_fcfs`
+    - Run 4-2:
+      - `eval "SCHEDULING_POLICY=priority $CELL ./inference/serve.sh single"`
+      - `python inference/scrape_metrics.py --tag q_prio --out q_prio_scrape_rate_16.csv --duration 140`
+      - `python inference/loadgen/loadgen.py --mode open --rate 16 --duration 120 --seed 0 \
+        --classes "$CLS" --send-priority --model smollm3-3b --tag q_prio_rate_16 --out-prefix q_prio_rate_16`
+- **Metrics:**
+  - Baseline bf16 run with FLASH_ATTEN: μ=7.298, peak throughput 1,824 tok/s · TTFT p99 @ c=64 4.17s · preemptions_total 0 · peak KV-cache util 35.8% · peak running 64
+  - Baseline bf16 run with FlashInfer: μ=8.241, peak throughput 2,060 tok/s · TTFT p99 @ c=64 3.95s · preemptions_total 0 · peak KV-cache util 35.8% · peak running 64
+  - fp8 experiments:
+    - fp8 (FlashInfer) run: μ=8.261, peak throughput 2,065 tok/s · TTFT p99 @ c=64 4.18s · preemptions_total 0 · peak KV-cache util 17.8% · peak running 64
+    - bf16 (FlashInfer) cliff run: μ @ c=320: 9.301, peak throughput 2,325 tok/s · TTFT p99 @ c=320 29.6s · preemptions_total 162 · peak KV-cache util 100% · peak running 188
+    - fp8 (FlashInfer) cliff run: μ @ c=320: 9.88, peak throughput 2,470 tok/s · TTFT p99 @ c=64 41.18s · preemptions_total 0 · peak KV-cache util 64.5% · peak running 241
+    - fp8 (FlashInfer) mbt=8192 cliff run: μ @ c=384: 10.63, peak throughput 2,657 tok/s · TTFT p99 @ c=64 26.24s · preemptions_total 127 · peak KV-cache util 100% · peak running 385
+  - prefix-caching experiments:
+    - Run 2-1 (APC off): μ=3.775, peak throughput 944 tok/s · TTFT p50 @spl=1536 89ms · preemptions_total 0 · peak KV-cache util 10% · peak running 19
+    - Run 2-2 (APC on): μ: 3.78, peak throughput 944 tok/s · TTFT p50 @spl=512->1024->1536->1984: 71ms->60ms->41ms->28ms · preemptions_total 0 · peak KV-cache util 6.2% · peak running 15
+    - Run 2-3 cliff (APC off): peak μ @ c=128: 8.86, peak throughput 2,214 tok/s · TTFT p50 @ c=128 0.85s · preemptions_total 128 · peak KV-cache util 100% · peak running 195
+    - Run 2-4 cliff (APC on): peak μ @ c=512: 26.8, peak throughput 6,698 tok/s · TTFT p50 @ c=64 1.29s · preemptions_total 0 · peak KV-cache util 89.6% · peak running 512
+  - Queue policy experiments:
+    - Run 4-1 (FCFS): μ=12.44, peak throughput 2,498 tok/s · TTFT p50 12.4s · TTFT p99 21s · preemptions_total 175 · peak KV-cache util 100% · peak running 276
+      - short prompt requests (128/64): μ=8.66, peak throughput 554 tok/s · TTFT p50 1.92s · TTFT p99 21s
+      - long prompt requests (2000/512): μ=3.78, peak throughput 1,935 tok/s · TTFT p50 4.9s · TTFT p99 21s
+    - Run 4-2 (priority): μ=11.84, peak throughput 2,368 tok/s · TTFT p50 0.31s · TTFT p99 28.6s · preemptions_total 103 · peak KV-cache util 100% · peak running 282
+      - short prompt requests (128/64): μ=8.24, peak throughput 527 tok/s · TTFT p50 0.29s · TTFT p99 0.57s
+      - long prompt requests (2000/512): μ=3.60, peak throughput 1,841 tok/s · TTFT p50 7.04s · TTFT p99 28.78s
+- **Observations:**
+  1. On A100 with this workload, fp8 KV is **not a throughput knob** (bandwidth saving emulated away) and its **capacity doubling is real but only reachable with a matching `mbt`.
+  2. APC on vs off: ~3.2× throughput and ~5–6× lower tail TTFT, simultaneously; but the gain is workload-contingent (77% shared here) — a no-shared-prefix workload gets none of it.
+  3. priority *redistributes* ~20 s of tail off the short class onto the long class at a ~5% throughput cost — it doesn't create capacity, it reprioritizes it.
+- **Incidents spawned:**
+  - incident_0013: fp8 KV cache: the bandwidth win Ampere emulates away, and the capacity win a second knob hides.
+  - incident_0014: Prefix caching: eliminating redundant prefill wins on three axes, and where the TTFT benefit floors.
+  - incident_0015: FCFS is class-blind, and priority scheduling redistributes the tail.
+- Cost:
+  * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  5.37 hour.
+  * Total cost: $1.99/hour * 5.37 hour = $10.69
