@@ -486,5 +486,88 @@ def test_prefix_caching_binding_flips_to_scheduler_when_memory_would_exceed_mns(
     assert p.cliff_apc == 512
 
 
+"""Regression tests for the tensor-parallel prediction (Tier-2 / I-5).
+
+Locks the one nuance that is the finding: KV shards by KV-head, so per-GPU KV/token
+= full / min(TP, num_kv_heads) — it bottoms out (replicates) once TP > num_kv_heads,
+and the capacity cliff saturates there. Plus weights ÷ TP and the comm crossover.
+"""
+
+ARCH = pkc.ModelArch.smollm3_3b()          # 4 KV heads, 36 layers
+GIB = pkc.GIB
+WEIGHTS = int(5.82 * GIB)                  # log-matched total weights
+GPU_MEM = int(40 * GIB)
+OVERHEAD = int(2.84 * GIB)
+
+
+def _tp(tp, mns=100_000, cliff_tp1=None):
+    return pkc.predict_tp(ARCH, tp, WEIGHTS, GPU_MEM, 0.9, OVERHEAD,
+                         16, 2000, 250, mns, kv_dtype_bytes=2, cliff_tp1=cliff_tp1)
+
+
+def test_kv_per_token_per_gpu_shards_then_replicates():
+    full = pkc.kv_bytes_per_token(ARCH, 2)          # 73728 (72 KiB)
+    assert pkc.kv_bytes_per_token_per_gpu(ARCH, 2, 1) == full
+    assert pkc.kv_bytes_per_token_per_gpu(ARCH, 2, 2) == full / 2
+    assert pkc.kv_bytes_per_token_per_gpu(ARCH, 2, 4) == full / 4
+    # TP=8 > 4 KV heads -> REPLICATE -> same per-GPU footprint as TP=4, NOT full/8
+    assert pkc.kv_bytes_per_token_per_gpu(ARCH, 2, 8) == full / 4
+    assert pkc.kv_bytes_per_token_per_gpu(ARCH, 2, 8) != full / 8
+
+
+def test_weights_shard_exactly_by_tp():
+    for tp in (1, 2, 4, 8):
+        assert _tp(tp).weight_bytes_per_gpu == pytest.approx(WEIGHTS / tp)
+
+
+def test_kv_replication_flag():
+    assert _tp(1).kv_replication == 1
+    assert _tp(4).kv_replication == 1
+    assert _tp(8).kv_replication == 2          # 8 GPUs / 4 KV heads
+
+
+def test_cliff_superlinear_to_kvheads_then_flat():
+    # high max_num_seqs so MEMORY binds throughout (not the scheduler cap)
+    p1 = _tp(1); p1 = _tp(1, cliff_tp1=p1.cliff)
+    p2 = _tp(2, cliff_tp1=p1.cliff)
+    p4 = _tp(4, cliff_tp1=p1.cliff)
+    p8 = _tp(8, cliff_tp1=p1.cliff)
+    # super-linear up to TP=4: cliff grows FASTER than TP (weights shrink too)
+    assert p2.cliff_scaling > 2.0
+    assert p4.cliff_scaling > 4.0
+    # flat at TP=8: doubling GPUs from 4 buys almost nothing (KV replicated)
+    assert p8.cliff / p4.cliff < 1.1
+    assert p8.cliff >= p4.cliff                 # a hair more (weights still shrink)
+
+
+def test_cliff_capped_by_max_num_seqs_flips_binding():
+    # with a low cap, higher TP binds on the scheduler, not memory
+    assert _tp(1, mns=512).binding == "kv_cache_memory"   # cliff 176 < 512
+    assert _tp(4, mns=512).binding == "max_num_seqs"      # mem cliff > 512
+
+
+def test_tp1_matches_single_gpu_cliff():
+    # TP=1 must reproduce the plain single-GPU cliff (~176 at this budget)
+    assert _tp(1).cliff == 176
+
+
+def test_comm_crossover_shape():
+    # decode step: bandwidth term shrinks with TP; comm grows with all-reduce latency.
+    # with a rising latency schedule, ITL should dip then rise (bandwidth -> comm bound).
+    gpu = pkc.GpuRoofline(peak_flops=312e12, peak_bandwidth_bytes_s=1.555e12)
+    n = pkc.estimate_param_count(ARCH)
+    B, C = 64, 2250
+    us = {1: 0.0, 2: 18.0, 4: 30.0, 8: 55.0}
+    itl = {}
+    for tp in (1, 2, 4, 8):
+        kv_gpu = pkc.kv_bytes_per_token_per_gpu(ARCH, 2, tp)
+        bw = (n * 2 / tp + B * C * kv_gpu) / gpu.peak_bandwidth_bytes_s
+        comm = 2 * ARCH.num_layers * us[tp] / 1e6
+        itl[tp] = bw + comm
+    assert itl[2] < itl[1]      # sharding helps first
+    assert itl[4] < itl[2]
+    assert itl[8] > itl[4]      # comm overtakes -> ITL rises again (the crossover)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
