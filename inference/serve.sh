@@ -65,6 +65,12 @@ GPU="${GPU:-0}"                          # which card (single mode); CUDA index
 
 MODEL_IMPL="${MODEL_IMPL:-auto}"
 
+# --- Tier-2 (TP) comm control. vLLM defaults to its CUSTOM all-reduce, which is
+# faster than NCCL for the small tensors decode produces (hidden x batch). It
+# materially sets the decode comm cost, so RECORD it and hold it constant across
+# TP degrees. Set to 1 to force NCCL -- a clean bonus A/B on decode comm at TP=8. ---
+DISABLE_CUSTOM_ALL_REDUCE="${DISABLE_CUSTOM_ALL_REDUCE:-}"
+
 # Where to tee the server log. The startup "# GPU blocks: N" line lives here --
 # that is your gate-#1 measurement, so DO NOT discard it.
 LOG_DIR="${LOG_DIR:-./serve_logs}"
@@ -85,6 +91,7 @@ preflight() {
   echo "block_size=$BLOCK_SIZE  max_num_seqs=$MAX_NUM_SEQS  kv_cache_dtype=$KV_CACHE_DTYPE"
   echo "max_num_batched_tokens=${MAX_NUM_BATCHED_TOKENS:-<engine default>}  seed=$SEED"
   echo "prefix_caching=${PREFIX_CACHING:-<engine default>}  scheduling_policy=${SCHEDULING_POLICY:-<engine default>}"
+  echo "attention_backend=${VLLM_ATTENTION_BACKEND:-<engine default>}  custom_all_reduce=${DISABLE_CUSTOM_ALL_REDUCE:+DISABLED (NCCL)}${DISABLE_CUSTOM_ALL_REDUCE:-on (vLLM custom)}"
   python -c "import vllm; print('vllm', vllm.__version__)" 2>/dev/null \
     || echo "WARN: could not import vllm to read version"
   command -v nvidia-smi >/dev/null && \
@@ -126,6 +133,10 @@ common_args() {
   if [[ -n "$SCHEDULING_POLICY" ]]; then
     args+=(--scheduling-policy "$SCHEDULING_POLICY")
   fi
+  # Tier-2: force NCCL all-reduce (default = vLLM custom). Unset -> no flag.
+  if [[ -n "$DISABLE_CUSTOM_ALL_REDUCE" ]]; then
+    args+=(--disable-custom-all-reduce)
+  fi
   printf '%s\n' "${args[@]}"
 }
 
@@ -165,6 +176,12 @@ serve_tp() {
   preflight
   local log="$LOG_DIR/tp${tp}_bs${BLOCK_SIZE}_seqs${MAX_NUM_SEQS}_mml${MAX_MODEL_LEN}_${RUN_TS}.log"
   echo "tensor_parallel_size=$tp  CUDA_VISIBLE_DEVICES=$devices  ->  $log"
+  echo "After startup, grep gate-#1 + confounds:"
+  echo "  grep -iE '# ?GPU blocks|KV cache|attention backend|all.?reduce' '$log'"
+  echo "NOTE: '# GPU blocks' is PER-GPU. KV shards by KV-head (SmolLM3 has 4); at TP>4 the KV"
+  echo "      heads REPLICATE (each across TP/4 GPUs), so per-GPU KV/token = full/min(TP,4) and"
+  echo "      aggregate capacity SATURATES at TP=4 -- TP=8 buys ~no extra cliff. Confirm the"
+  echo "      attention backend line is IDENTICAL across TP degrees (the 0013 backend confound)."
   # shellcheck disable=SC2046
   CUDA_VISIBLE_DEVICES="$devices" vllm serve $(common_args) \
     --tensor-parallel-size "$tp" 2>&1 | tee "$log"

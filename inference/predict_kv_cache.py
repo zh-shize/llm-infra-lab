@@ -724,6 +724,133 @@ def render_prefix_caching(arch: ModelArch, budget: GpuBudget, gpu: GpuRoofline,
     return "\n".join(L)
 
 
+# ===========================================================================
+# Tensor-parallel sweep (Tier-2 / I-5) -- what sharding one model across GPUs costs
+# ===========================================================================
+# TP splits each layer's matmuls (and KV cache) across TP GPUs. Memory is clean to
+# model analytically; the comm cost (2 all-reduces/layer/token) is MEASURED on the
+# node (allreduce_bench.py), like the fp8 emulation cost -- better measured than spec'd.
+#
+# The one nuance that IS the finding: the KV cache shards BY KV-HEAD. SmolLM3 has 4.
+# So per-GPU KV/token = full / min(TP, num_kv_heads); at TP > num_kv_heads the heads
+# REPLICATE (each on TP//num_kv_heads GPUs) and the per-GPU footprint bottoms out ->
+# the capacity cliff scales super-linearly up to TP=kv_heads, then FLATTENS.
+
+
+def kv_bytes_per_token_per_gpu(arch: ModelArch, dtype_bytes: int, tp: int) -> float:
+    """Per-GPU KV bytes/token under TP: full cache / min(TP, num_kv_heads) -- the
+    min() captures KV-head replication when TP exceeds the KV-head count."""
+    return kv_bytes_per_token(arch, dtype_bytes) / min(tp, arch.num_kv_heads)
+
+
+@dataclass
+class TPPrediction:
+    tp: int
+    kv_shards: int                 # min(tp, num_kv_heads) -- effective KV shard count
+    kv_replication: int            # tp // kv_shards  (1 until tp > num_kv_heads)
+    weight_bytes_per_gpu: float
+    kv_bytes_per_token_per_gpu: float
+    kv_budget_bytes_per_gpu: float
+    num_kv_blocks: int
+    cliff: int
+    cliff_scaling: float
+    binding: str
+
+
+def predict_tp(arch: ModelArch, tp: int, total_weight_bytes: float, gpu_mem_bytes: float,
+               util: float, overhead_bytes: float, block_size: int, prompt_len: int,
+               output_len: int, max_num_seqs: int, kv_dtype_bytes: int,
+               cliff_tp1: Optional[int] = None) -> TPPrediction:
+    allowed = gpu_mem_bytes * util
+    w_gpu = total_weight_bytes / tp                       # weights shard exactly /TP
+    kv_shards = min(tp, arch.num_kv_heads)
+    kv_per_tok_gpu = kv_bytes_per_token(arch, kv_dtype_bytes) / kv_shards
+    kv_budget = allowed - w_gpu - overhead_bytes
+    n_blocks = int(kv_budget // (kv_per_tok_gpu * block_size)) if kv_budget > 0 else 0
+    ctx = prompt_len + output_len
+    blocks_per_seq = -(-ctx // block_size)
+    mem_seqs = n_blocks // blocks_per_seq if blocks_per_seq else 0
+    if mem_seqs <= max_num_seqs:
+        cliff, binding = mem_seqs, "kv_cache_memory"
+    else:
+        cliff, binding = max_num_seqs, "max_num_seqs"
+    scaling = (cliff / cliff_tp1) if cliff_tp1 else 1.0
+    return TPPrediction(
+        tp=tp, kv_shards=kv_shards, kv_replication=tp // kv_shards,
+        weight_bytes_per_gpu=w_gpu, kv_bytes_per_token_per_gpu=kv_per_tok_gpu,
+        kv_budget_bytes_per_gpu=kv_budget, num_kv_blocks=n_blocks,
+        cliff=cliff, cliff_scaling=scaling, binding=binding)
+
+
+def render_tp_sweep(arch: ModelArch, gpu: GpuRoofline, tp_list: list[int],
+                    total_weight_bytes: float, gpu_mem_bytes: float, util: float,
+                    overhead_bytes: float, block_size: int, prompt_len: int,
+                    output_len: int, max_num_seqs: int, kv_dtype_bytes: int,
+                    weight_dtype_bytes: int, n_params: int, decode_batch: int,
+                    decode_context: int, allreduce_us: Optional[list[float]] = None) -> str:
+    L: list[str] = []
+    L.append("=" * 78)
+    L.append("TENSOR-PARALLEL SWEEP (Tier-2 / I-5) -- sharding one model across GPUs")
+    L.append("=" * 78)
+    L.append(f"  {arch.num_kv_heads} KV heads -> KV shards across min(TP,{arch.num_kv_heads}) GPUs; "
+             f"TP>{arch.num_kv_heads} REPLICATES KV heads (per-GPU footprint bottoms out).")
+    L.append(f"  workload: prompt={prompt_len}+output={output_len}={prompt_len+output_len} tok/seq, "
+             f"bs={block_size}, max_num_seqs={max_num_seqs}")
+    L.append("")
+    L.append(f"  {'TP':>3} {'wt/GPU':>8} {'KV/tok/GPU':>10} {'KVbudget':>9} {'#blk/GPU':>9} "
+             f"{'cliff':>6} {'×TP1':>6} {'KVrepl':>6}  binding")
+    L.append("  " + "-" * 84)
+    tp1 = None
+    preds: list[TPPrediction] = []
+    for tp in tp_list:
+        p = predict_tp(arch, tp, total_weight_bytes, gpu_mem_bytes, util, overhead_bytes,
+                       block_size, prompt_len, output_len, max_num_seqs, kv_dtype_bytes,
+                       cliff_tp1=tp1)
+        if tp1 is None:
+            tp1 = p.cliff
+            p = predict_tp(arch, tp, total_weight_bytes, gpu_mem_bytes, util, overhead_bytes,
+                           block_size, prompt_len, output_len, max_num_seqs, kv_dtype_bytes,
+                           cliff_tp1=tp1)
+        preds.append(p)
+        L.append(f"  {tp:>3} {p.weight_bytes_per_gpu/GIB:>6.2f}G {p.kv_bytes_per_token_per_gpu/KIB:>7.0f}KiB "
+                 f"{p.kv_budget_bytes_per_gpu/GIB:>8.1f}G {p.num_kv_blocks:>9,} {p.cliff:>6,} "
+                 f"{p.cliff_scaling:>5.2f}× {p.kv_replication:>5}×  {p.binding}")
+    L.append("")
+    L.append(f"  Read: cliff scales SUPER-linearly up to TP={arch.num_kv_heads} (KV shards AND weights")
+    L.append(f"  shrink per GPU), then FLATTENS at TP>{arch.num_kv_heads} where KVrepl>1 -- doubling GPUs")
+    L.append("  buys ~no extra capacity because the KV is stored redundantly.")
+    if any(p.binding == "max_num_seqs" for p in preds):
+        L.append(f"  (cliff hits max_num_seqs={max_num_seqs} at higher TP -> raise --max-num-seqs so")
+        L.append("   MEMORY binds; the saturation then shows in the cliff, not just #blk/GPU.)")
+
+    if allreduce_us is not None:
+        L.append("")
+        L.append(f"  DECODE latency vs TP -- bandwidth shard-speedup vs all-reduce comm penalty")
+        L.append(f"  ({2 * arch.num_layers} all-reduces/token = 2/layer × {arch.num_layers} layers; "
+                 f"batch={decode_batch}, context={decode_context}):")
+        L.append(f"    {'TP':>3} {'bw step':>8} {'comm add':>9} {'ITL est':>8} {'×TP1':>6}  binding")
+        L.append("    " + "-" * 52)
+        itl1 = None
+        for p, us in zip(preds, allreduce_us):
+            bw_bytes = n_params * weight_dtype_bytes / p.tp \
+                + decode_batch * decode_context * p.kv_bytes_per_token_per_gpu
+            bw_step = bw_bytes / gpu.peak_bandwidth_bytes_s
+            comm = 2 * arch.num_layers * us / 1e6
+            itl = bw_step + comm
+            if itl1 is None:
+                itl1 = itl
+            bound = "comm" if comm > bw_step else "bandwidth"
+            L.append(f"    {p.tp:>3} {bw_step*1e3:>6.2f}ms {comm*1e3:>7.2f}ms "
+                     f"{itl*1e3:>6.2f}ms {itl/itl1:>5.2f}×  {bound}")
+        L.append("")
+        L.append("    all-reduce us is MEASURED (allreduce_bench.py, decode payload = batch×2048×2 B),")
+        L.append("    per TP, not spec'd. Validate the SHAPE: ITL rises with TP once comm overtakes the")
+        L.append("    (shrinking) bandwidth term; prefill goes the OTHER way (compute÷TP, comm amortized).")
+    L.append("")
+    L.append("  NOTE: per-GPU figures. weights÷TP exact; overhead approximate at TP>1 (NCCL buffers add).")
+    return "\n".join(L)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -773,6 +900,14 @@ def main() -> None:
     ap.add_argument("--shared-prefix-len", type=int, default=1024,
                     help="shared prompt-prefix length for --prefix-caching (match loadgen "
                          "--shared-prefix-len; align to block_size for a clean hit)")
+    ap.add_argument("--tp-sweep", default=None,
+                    help="Tier-2 tensor-parallel sweep, e.g. '1,2,4,8'. Prints per-GPU weights, "
+                         "KV/token, KV budget, and the capacity cliff per TP degree (with the "
+                         "KV-head-replication saturation). Uses --decode-batch/--decode-context.")
+    ap.add_argument("--allreduce-us", default=None,
+                    help="MEASURED per-all-reduce latency (us) at the decode payload, one per "
+                         "--tp-sweep degree (e.g. '0,18,30,55'). From allreduce_bench.py on the node. "
+                         "If given, adds the decode ITL prediction (bandwidth shard vs comm penalty).")
     args = ap.parse_args()
 
     if args.config:
@@ -828,6 +963,24 @@ def main() -> None:
                                     args.output_len, args.max_num_seqs,
                                     args.shared_prefix_len, kv_dtype_bytes,
                                     weight_dtype_bytes))
+
+    if args.tp_sweep:
+        gpu = GpuRoofline(peak_flops=args.peak_tflops * 1e12,
+                          peak_bandwidth_bytes_s=args.peak_bw_tbs * 1e12)
+        tp_list = [int(x) for x in args.tp_sweep.split(",")]
+        allreduce_us = None
+        if args.allreduce_us:
+            allreduce_us = [float(x) for x in args.allreduce_us.split(",")]
+            if len(allreduce_us) != len(tp_list):
+                ap.error("--allreduce-us must have one value per --tp-sweep degree")
+        print()
+        print(render_tp_sweep(arch, gpu, tp_list, weight_bytes,
+                              int(args.gpu_memory_gib * GIB), args.util,
+                              int(args.overhead_gib * GIB), block_sizes[0],
+                              args.prompt_len, args.output_len, args.max_num_seqs,
+                              kv_dtype_bytes, weight_dtype_bytes,
+                              estimate_param_count(arch), args.decode_batch,
+                              args.decode_context, allreduce_us))
 
 
 if __name__ == "__main__":
