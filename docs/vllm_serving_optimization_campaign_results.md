@@ -220,6 +220,55 @@ reconfirmed: the cliff predictor was ~6–8% low in absolute terms at *both* bf1
 
 ---
 
+## 5b. Tier-2: does sharding one model across GPUs help? (I-5, incident 0016)
+
+Everything above is single-GPU. The obvious next lever is the biggest-looking one — **tensor parallelism**:
+split the model across 2/4/8 GPUs. For a 3B model that *fits on one 40GB card*, the honest question isn't
+"more GPUs = more throughput," it's "what does sharding *cost*?" — and the answer, measured on 8×A100-40GB
+(single NVSwitch), is the same trace-prominence inversion: the flashy resource (8 GPUs) isn't the effective
+one; the binding constraint is the model's **4 KV heads**.
+
+Method note first, because it's part of the result: **NVLink can't be measured on one GPU**, so the comm
+cost (2 all-reduces/layer/token) was measured on the node — and the microbench needed *two* rounds of
+hardening (wall-clock → CUDA events → still bimodal between runs). The honest landing was to **bracket the
+comm at ~40–90 µs (latency-bound) and let the on-node latency run be the real measurement**, rather than
+chase three-run agreement on a synthetic anchor.
+
+The sweep (TP=1/2/4; TP=8 below):
+
+| axis | TP=1 | TP=2 | TP=4 | reading |
+|---|---|---|---|---|
+| ITL (latency) | 9.1 ms | 6.0 (×0.66) | 4.8 (×0.53) | helps, **knee at TP=2** (−3.1 then −1.2 ms) |
+| cliff (capacity) | 177 | 386 (×2.18) | 798 (×4.51) | **super-linear** (KV shards + weights÷TP) |
+| μ/GPU (efficiency) | 8.9 | 7.61 (−15%) | 5.97 (−33%) | **falls, accelerating → replicas win** |
+
+Three findings, each on-thesis:
+
+- **Latency helped *more* than predicted** — and that's the interesting part. My serial-comm model said TP
+  ITL would land in [5.6, 9.2] ms at TP=4; measured 4.8 ms, *below* the band. The gap is the finding: vLLM
+  **overlaps ~80% of the all-reduce behind compute**, so a correctly-labeled upper-bound prediction let the
+  measurement quantify the overlap. (It also corrected my *first* take — I'd said "TP hurts ITL"; it's a
+  crossover, and for a small model the first shard genuinely helps.)
+- **Capacity scaled super-linearly, then hit a hard wall.** Cliff ×2.18 → ×4.51 (predicted from each
+  serve's actual KV pool, within 1–3%). But **TP=8 doesn't run**: 4 KV heads ÷ 8 GPUs = 0.5 head/GPU, which
+  the Transformers backend can't represent (a `torch.compile` reshape crash), and there's no native impl to
+  replicate them. The predicted "capacity flattens at TP=8" turned out to be the *harder* result — a
+  categorical wall at TP > kv_heads, not a soft rolloff.
+- **Throughput-per-GPU fell, fast.** μ/GPU −15% → −33%: four TP=1 replicas (35.6 req/s) beat one TP=4
+  instance (23.9) by **49%**. This is the quantitative "replicate, don't shard" — and it justifies the
+  descoped replica/LB harness without building it.
+
+**Verdict:** for a small GQA model on tight cards, **TP=2 is the only degree that earns its cost** (real
+latency + capacity gains for a 15% efficiency hit); TP=4 is marginal (a third of your throughput for ~1 ms
+ITL); TP=8 is impossible. The useful-TP ceiling is `num_kv_heads`, not GPU count. (Bonus, same node: vLLM's
+custom all-reduce beats NCCL by **24%** on decode ITL — so part of even the thin TP latency win depends on
+picking the right collective kernel.)
+
+The two knobs-are-not-free lessons recurred here too: `max_num_seqs` trades KV pool for scheduler/graph
+memory (~4.6 GiB/1024 seqs), and overhead is `36 − weights − pool` read off the log per TP, never assumed.
+
+---
+
 ## 6. Limitations & honest scope
 
 - **Single runs at single operating points.** Effects are cleanly separated (backend +13% ≫ noise;

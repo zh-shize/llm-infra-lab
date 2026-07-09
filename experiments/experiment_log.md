@@ -8,8 +8,8 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 |-------|-------|---------------------|-------|-----------|---|
 | 1 | 1 | Lambda Labs/8xA100(40GB SXM4) | No | 5.12 hours | $81.57 |
 | 2 | 2 | Lambda Labs/8xA100(80GB SXM4), 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 15.07 hours | $223.87 |
-| | | | | | |
-| | | | | **Total** | |
+| 3 | 3 | Lambda 8xA100(40GB, SXM4), 1xA100(40GB, SXM4) | No | 18.04 hours | $76.79 |
+| | | | | **Total** | $382.23 |
 
 ---
 
@@ -602,3 +602,76 @@ write-up, and the place you tally compute spend. Append; never overwrite.
 - Cost:
   * 1xA100(40GB SXM4) rate at $1.99/hour. Total runtime:  5.37 hour.
   * Total cost: $1.99/hour * 5.37 hour = $10.69
+
+
+### SERVE-005
+- **Date:** 2026-07-08
+- **Goal:** Measure what TP costs vs buys for a 3B model (4 KV heads) that fits on one 40GB A100, sweeping TP ∈ {1,2,4,8} — shard or replicate? (SmolLM3-3B, 8xA100-40GB)
+- **Config:** model HuggingFaceTB/SmolLM3-3B · TP degree TP=1· `--gpu-memory-utilization` 0.9 · `--max-num-seqs` 512 · `--max-model-len` 4096 · `--max-num-batched-tokens` 2048/8192, dtype bf16/fp8 · chunked prefill on/off (check detailed commands)
+- **Load profile:** MAX_NUM_BATCHED_TOKENS level(s) 2048, 8192 · prompt-length distribution 2000 for long prefill, 128 for short prefill· output-length distribution 512 for long decode, 64 for short decode
+- **Command:**:
+  - `export ACELL="MAX_NUM_SEQS=512 BLOCK_SIZE=16 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 VLLM_ATTENTION_BACKEND=FLASH_ATTN"`
+  - `export BCCELL="MAX_NUM_SEQS=1024 MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 VLLM_ATTENTION_BACKEND=FLASH_ATTN"`
+  - `MAX_NUM_SEQS=1024 MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 VLLM_ATTENTION_BACKEND=FLASH_ATTN`
+  - `eval "MAX_NUM_SEQS=1024 MAX_NUM_BATCHED_TOKENS=8192 BLOCK_SIZE=16 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 VLLM_ATTENTION_BACKEND=FLASH_ATTN ./inference/serve.sh tp $TP"`
+  - Step 0 — measure the all-reduce, then lock predictions (before serving):
+    - `for N in 2 4 8; do
+        echo "===== $N GPUs ====="; torchrun --nproc_per_node=$N allreduce_bench.py | tee allreduce_${N}gpu.txt
+      done`
+    - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --weight-gib 5.82 --overhead-gib 5.20 \
+      --block-size 16 --prompt-len 2000 --output-len 250 --max-num-seqs 2048 \
+      --tp-sweep 1,2,4,8 --allreduce-us 0,48.5,44.6,111.4 --decode-batch 64 --decode-context 2250`
+    - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --weight-gib 5.82 --overhead-gib 5.20 \
+      --block-size 16 --prompt-len 2000 --output-len 250 --max-num-seqs 2048 \
+      --tp-sweep 1,2,4,8 --allreduce-us 0,40,40,90 --decode-batch 64 --decode-context 2250`
+    - `python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --weight-gib 5.82 --overhead-gib 5.20 \
+      --block-size 16 --prompt-len 2000 --output-len 250 --max-num-seqs 2048 \
+      --tp-sweep 1,2,4,8 --allreduce-us 0,90,90,90 --decode-batch 64 --decode-context 2250`
+  - The sweep — run this block for TP = 1, 2, 4, 8:
+    - TP runs:
+      - `export TP=1` <- set to 1, then 2, then 4, then 8
+      - `eval "$ACELL ./inference/serve.sh tp $TP"`
+      - A — Latency @ low load:
+        - `python inference/loadgen/loadgen.py --mode open --rate 4 --duration 90 \
+          --prompt-len 2000 --output-len 250 --model smollm3-3b \
+          --tag tp${TP}_lat --out-prefix tp${TP}_lat`
+        - read: ttft_p50/p99 (prefill, should hold/drop with TP) and itl_p50/p99 + tpot (the crossover)
+        - then KILL this serve.
+      - B + C — Throughput & cliff, one ramp
+        - `eval "$BCCELL ./inference/serve.sh tp $TP"`
+        - `python inference/scrape_metrics.py --tag tp${TP}_ramp --out tp${TP}_ramp_scrape.csv`
+        - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512,768,1024 --duration 45 \
+          --prompt-len 2000 --output-len 250 --model smollm3-3b \
+          --tag tp${TP}_ramp --out-prefix tp${TP}_ramp`
+        - read: mu(TP) = max throughput_req_s in the summary; cliff(TP) = where preemptions_delta first > 0 cache_usage -> ~100% in the scrape (map to the concurrency level via running+waiting).
+      - Kill serve, bump TP, repeat.
+      - TP=8 vLLM launch failed
+  - Custom all-reduce vs NCCL at TP=8:
+    - `eval "DISABLE_CUSTOM_ALL_REDUCE=1 $ACELL ./inference/serve.sh tp 8"`
+    - `grep -i 'custom.all.reduce\|all.reduce' serve_logs/tp8_*.log | tail -2`
+    - `python inference/loadgen/loadgen.py --mode open --rate 4 --duration 90 \
+      --prompt-len 2000 --output-len 250 --model smollm3-3b \
+      --tag tp4_nccl_lat --out-prefix tp4_nccl_lat`
+    - read: itl_p50/p99 nccl vs custom — how much of the TP=8 decode penalty is the comm implementation.
+- **Metrics:**
+  - TP=1:
+    - A — Latency run: μ=3.755, peak throughput 944 tok/s · TTFT p99 0.195s · preemptions_total 0 · peak KV-cache util 8% · peak running 15
+    - B + C — Throughput & cliff run: peak μ @c=512 8.909, peak throughput 2,227 tok/s · TTFT p99 @ c=512 47.30s · preemptions_total 294 · peak KV-cache util 100% · peak running 179
+  - TP=2:
+    - A — Latency run: μ=3.799, peak throughput 950 tok/s · TTFT p99 0.128s · preemptions_total 0 · peak KV-cache util 3.3% · peak running 14
+    - B + C — Throughput & cliff run: peak μ @c=256 15.216, peak throughput 3,804 tok/s · TTFT p99 @ c=256 10.84s · preemptions_total 203 · peak KV-cache util 100% · peak running 388
+  - TP=4:
+    - A — Latency run: μ=3.812, peak throughput 953 tok/s · TTFT p99 0.099s · preemptions_total 0 · peak KV-cache util 1.1% · peak running 9
+    - B + C — Throughput & cliff run: peak μ @c=512 23.895, peak throughput 5,974 tok/s · TTFT p99 @ c=512 15.92s · preemptions_total 29 · peak KV-cache util 100% · peak running 798
+  - TP=8: TP=8 vLLM launch failed
+- **Observations:**
+  1. ITL improves with a knee at TP=2 (9.1→6.0→4.8 ms), better than predicted (vLLM overlaps ~80% of comm).
+  2. Cliff scales super-linearly: 177→386→798 (×2.18, ×4.51).
+  3. μ/GPU falls −15%→−33%: replicas beat one TP=4 instance by 49% → replicate, don't shard.
+  4. TP=8 is a hard wall (4 KV heads can't shard 8 ways); useful-TP ceiling = num_kv_heads = 4.
+  5. Custom all-reduce beats NCCL by 24% on decode ITL.
+- **Incidents spawned:**
+  - incident_0016: Tensor parallelism for a model that fits on one GPU: diminishing latency, super-linear capacity, and a hard wall at TP=8.
+- Cost:
+  * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime:  2.94 hour.
+  * Total cost: $15.92/hour * 2.94 hour = $46.8
