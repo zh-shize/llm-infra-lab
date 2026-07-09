@@ -30,8 +30,9 @@ Env overrides: ITERS (default 200), TRIALS (11), WARMUP (50).
 import os
 import statistics
 
-import torch
-import torch.distributed as dist
+# torch is imported lazily inside the functions that run on the node, so this module
+# (and its pure helpers _iqr / busbw_gbs, which the unit tests cover) imports without
+# the GPU stack present.
 
 # 4 KiB (single-token decode) ... 16 MiB (prefill chunk). 256 KiB ~ decode all-reduce
 # payload at batch 64 (64 * hidden 2048 * 2 B) -- the row that feeds --allreduce-us.
@@ -43,13 +44,23 @@ TRIALS = int(os.environ.get("TRIALS", 11))
 
 
 def _iqr(xs):
+    """(median, p25, p75) of xs. Median is robust to the outlier trials that made the
+    wall-clock v1 swing 2x -- that robustness is what the unit tests lock."""
     xs = sorted(xs)
     q = statistics.quantiles(xs, n=4) if len(xs) >= 4 else [xs[0], statistics.median(xs), xs[-1]]
     return statistics.median(xs), q[0], q[2]   # median, p25, p75
 
 
+def busbw_gbs(nbytes, world, latency_us):
+    """Ring all-reduce bus bandwidth (GB/s) from per-op latency: 2(n-1)/n * bytes / time.
+    The 2(n-1)/n factor is the standard nccl-tests ring-algorithm bus-bandwidth correction."""
+    return 2 * (world - 1) / world * nbytes / (latency_us / 1e6) / 1e9
+
+
 def time_size(nbytes, world):
     """Return (median_us, p25_us, p75_us) per-op latency over TRIALS, max across ranks."""
+    import torch
+    import torch.distributed as dist
     x = torch.empty(nbytes // 2, dtype=torch.float16, device="cuda")
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
@@ -77,6 +88,8 @@ def time_size(nbytes, world):
 
 
 def main():
+    import torch
+    import torch.distributed as dist
     dist.init_process_group("nccl")
     rank, world = dist.get_rank(), dist.get_world_size()
     torch.cuda.set_device(int(os.environ.get("LOCAL_RANK", rank)))
@@ -92,7 +105,7 @@ def main():
         if nbytes == DECODE_PAYLOAD:
             decode_med = med
         if rank == 0:
-            busbw = 2 * (world - 1) / world * nbytes / (med / 1e6) / 1e9   # med us -> s
+            busbw = busbw_gbs(nbytes, world, med)
             tag = "  <- decode payload (batch64)" if nbytes == DECODE_PAYLOAD else ""
             print(f"  {nbytes:>10} {nbytes/1024:>7.0f} {med:>8.1f} {p25:>8.1f} {p75:>8.1f} "
                   f"{busbw:>10.1f}{tag}")
