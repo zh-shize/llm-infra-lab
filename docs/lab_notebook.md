@@ -124,6 +124,14 @@
   2. For fp8, the capacity doubling is real but masked by `mbt`.
   3. For scheduling policy experiments, need to increase the rate (8->16) to overload the queue, so that different policies' performance can be presented.
 
+### Session 9 — 2026-07-08 — Phase 3 Inference: Tier 2: TP-degree sweep
+- **What I set up:** 8×A100-40GB TP sweep with a two-cell design (latency vs throughput/cliff), an extended predictor (KV-head replication + comm term), a hardened all-reduce microbench, and per-TP gate-#1 checks.
+- **What went well:**
+  Predict-then-measure held tightly — the cliff predictions landed within 1–3% at every degree, gate-#1 caught the max_num_seqs/pool interaction before it corrupted the cliff numbers, backend/comm confounds were controlled (FLASH_ATTN pinned, single-variable NCCL A/B), and the TP=8 failure resolved into a clean, concrete finding rather than a dead end.
+- **What didn't work:**
+  1. The all-reduce microbench never fully stabilized — wall-clock v1 gave 2× jitter, CUDA-event v2 fixed intra-run noise but medians still drifted ~2× between runs (clock/NCCL-algorithm drift), so the comm cost had to be bracketed [40–90 µs] rather than pinned;
+  2. Two of my pre-node predictions were initially wrong (TP "hurts" ITL → actually helps via overlap; TP=8 "soft flattening" → actually a hard crash).
+
 ---
 
 ## Incidents
@@ -143,6 +151,7 @@ Index of postmortems in `docs/incidents/`:
 - [ ] `0013-fp8 KV cache: the bandwidth win Ampere emulates away, and the capacity win a second knob hides` - [incident_0013](./incidents/incident_0013.md)
 - [ ] `0014-Prefix caching: eliminating redundant prefill wins on three axes, and where the TTFT benefit floors` - [incident_0014](./incidents/incident_0014.md)
 - [ ] `0015-Head-of-line blocking: FCFS is class-blind, and priority scheduling redistributes the tail` - [incident_0015](./incidents/incident_0015.md)
+- [ ] `0016-Tensor parallelism for a model that fits on one GPU: diminishing latency, super-linear capacity, and a hard wall at TP=8` - [incident_0016](./incidents/incident_0016.md)
 
 ## Plots
 Index of figures in `docs/plots/`:
