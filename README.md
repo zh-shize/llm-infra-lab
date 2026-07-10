@@ -1,106 +1,333 @@
 # llm-infra-lab
 
-**Standing up a production LLM training and serving stack on 8×A100 — then breaking it on purpose and in the wild, and documenting every fix.**
+**A measurement-driven study of LLM systems — distributed training (FSDP2 on 8×A100) and
+inference serving (vLLM) — that sizes the gap between real behavior and its theoretical roofline,
+root-causes the gap, and quantifies the fix.**
 
-This repo is an engineering log, not a model release. The deliverable is the **debugging narrative**: continued pretraining of a 3B model with FSDP2, served with vLLM, pushed until it failed in concrete, reproducible ways — OOMs, NCCL hangs, throughput cliffs, tail-latency blowups — each diagnosed and fixed like an on-call incident. The training run and the serving cluster are the substrate; the system-level failures and their resolutions are the point.
+Two co-equal tracks: **training reliability & performance** and **serving performance**.
 
-Background: distributed-systems / infrastructure engineer moving into AI infra. The thesis of the project is that the skills transfer — and that the way to show it is to operate the real stack and fix it when it breaks, not to reimplement a toy.
+**16 incident write-ups · 3 Campaign write-ups · 162 tests · 8×A100 (40/80 GB, SXM4) · FSDP2 + vLLM 0.14 (V1) · SmolLM3-3B · $382 total compute**
 
-## Results at a glance
+> **Recurring finding — the thesis of this repo:** *the prominent cost is rarely the binding one.*
+> The big number in a trace, the flashy resource, the obvious knob — rarely the thing that actually
+> sets the limit. Every study below finds the real bound by **predicting it first**, controlling the
+> confound, and reporting the negative. The work is telling apparent cost from binding cost with a
+> measured delta, not an intuition.
 
-_(fill in as they land — lead with the numbers and the plots)_
+Each study is a reproducible **incident report** (symptom → investigation timeline → root cause → fix
+→ validation → generalization) — the format I'd use on a performance / on-call team: honest about
+negatives, explicit about which signal is authoritative, and predict-then-measure so every number is
+a test of a prior rather than a fishing trip.
 
-- Continued pretraining of `SmolLM3-3B-Base` with **FSDP2** across 8×A100; **MFU `<X>`%** after fixing `<…>` (from `<baseline>`%).
-- Scaling efficiency 1→8 GPUs: **`<X>`%**.
-- vLLM serving: throughput-vs-concurrency knee at **`<C>` concurrent requests**; mapped TTFT/ITL percentiles and the KV-cache saturation point.
-- **`<N>` documented incidents** (organic + induced) → [`docs/incidents/`](docs/incidents/).
-- Showcase findings: `<e.g. tensor parallelism hurt this small model>`; prefill is compute-bound while decode is memory-bandwidth-bound (roofline-verified); one slow replica degrades cluster p99 differently under each load-balancing policy.
+---
 
-## Stack & key decisions
+## Results
 
-| Choice | What & why |
-|--------|-----------|
-| **Model** | `HuggingFaceTB/SmolLM3-3B-Base` — fully open (published recipe + intermediate checkpoints); vLLM-served via the transformers backend. |
-| **Workload** | **Continued pretraining** for ~1,000 steps on a FineWeb-Edu slice, fresh optimizer + short LR re-warmup. Framed honestly as continued pretraining, not a resume of the original run. |
-| **Training** | HF `Trainer` with **FSDP2** (`fsdp_version=2`, `fully_shard`), sharding configured explicitly. Plus a raw `fully_shard` reference loop for differential diagnosis. DeepSpeed ZeRO-3 as a comparison point. |
-| **Serving** | vLLM (OpenAI-compatible API), single instance and an nginx-balanced cluster. |
-| **Observability** | wandb (experiment metrics + fault markers + A/B overlays), DCGM→Prometheus→Grafana (system + vLLM serving), PyTorch profiler / Nsight (kernel-level "why"). |
-| **Discipline** | Every injected fault is an off-by-default flag, A/B'd against a clean baseline. Each issue is tagged **organic** vs **induced** in the ledger. |
+Each row is a *finding*, not a feature. The last column is the point: what actually bound the system,
+versus what looked like it did.
 
-## Layout
+### Training — FSDP2 on 8×A100
+
+| Study | Headline result | What actually bound it |
+|---|---|---|
+| **Activation-memory budget** (`0002`) | **Predicted the batch-4 OOM from a memory budget** before renting the node; activation checkpointing turned a dangerous ~1.5 GB headroom into ~10 GB and unlocked batch 4 | FSDP shards *states, not activations* — the 40 GB wall is purely an **activation budget**. The dominant term is the wide **SwiGLU MLP** (2048→11008, ×2 projections), not attention; a naïve budget was **1.9× low** for exactly that reason. Checkpointing costs ~16% at fixed batch (isolated on 80 GB) — net-positive only because it unlocks a bigger batch on memory-bound hardware. |
+| **The ~15% GPU-idle hunt** (`0003`) | Recovered **74% of per-step idle** (772→204 ms) and ~9% end-to-end — *after* a provably-correct fix to the trace-dominant sync recovered **zero** | Not the every-forward D2H mask sync that dominated the trace (fully hidden behind the kernel backlog) — it was **single-process dataloader starvation**. The scary trace entry was critical-path-free; the boring one bound throughput. *The origin of this repo's thesis.* |
+| **"comm%" is an untrustworthy metric** (`0004`) | The "**25% communication**" headline swung **15→25% across identical runs**; true **exposed comm was <2%** and reproducible | NCCL's `RING_LL` collective **busy-spins on late peers inside the kernel**, so the profiler bills peer-wait as transfer: `comm-volume = bytes + idle-spin`, conflated. Per-call duration doubled at fixed call count (worst call **46 ms**) proved it. Report **exposed** (critical-path) comm, not volume. |
+| **Straggler under a sync collective** (`0006`) | One rank sleeping 3 s/step cut **whole-cluster throughput −31%** (52.4k→36.0k tok/s) and **MFU −13 pts** (41→28%) — *every* rank slowed, not just the sleeper | The **synchronous FSDP all-reduce is a barrier**: it runs at the speed of the slowest rank, so one degraded GPU taxes all eight. Memory unchanged — a pure timing coupling. The training-side twin of the inference straggler. |
+| **Kill a rank, verify the resume** (`0007`) | One rank's `os._exit` tore down all 8 (elastic all-or-nothing); **wandb showed `Running` for minutes** after death. Resume from the sharded **DCP checkpoint reproduced the pre-kill step exactly** (loss/grad_norm/lr identical) | **Liveness must be watched at the process/orchestrator layer, not the metrics layer** — wandb infers life from received data and lags by the heartbeat window. Proved correct restore (identical first step) vs expected FP-nonassociative drift; measured the **~110 s all-GPU stall** of a synchronous ~45 GB DCP save. |
+
+![Weak-scaling 1→8 GPUs: throughput and MFU](docs/plots/scaling_perf_exp/throughput_vs_gpus.png)
+
+*Weak-scaling 1→8 GPUs: throughput scales near-linearly and MFU holds ~46% — but only after `0003`/`0004`
+corrected what the profiler was mismeasuring (host-side idle mistaken for communication cost).*
+
+### Inference — vLLM 0.14 (V1)
+
+| Study | Headline result | What actually bound it |
+|---|---|---|
+| **KV-cache cliff prediction** (`0009`) | Predicted **KV/token to the byte** (72 KiB) and the cliff location within ~10% (172 predicted → ~190 realized, a deliberately conservative floor) — before any GPU time | The **GQA trap** — counting query heads (16) instead of KV heads (4) overestimates the KV cache 4× and predicts the cliff at ¼ the true concurrency. |
+| **fp8 KV cache** (`0013`) | The observed **+13% throughput was +0.2% fp8** | The +13% was a **FlashInfer-vs-FlashAttention kernel swap that fp8 silently forces**; the A100 has no native fp8, so emulation eats the bandwidth saving. Isolated with a same-backend control. |
+| **Prefix caching (APC)** (`0014`) | **3.2× TTFT, 3.2× throughput, and capacity rides preemption-free from the ~190 cliff to the 512-seq cap — a Pareto win** | The TTFT benefit **floors at the roofline ridge** (`0.008 → 0.10 → 0.31`): naïve token-fraction → bandwidth-bound ridge floor → fixed per-request overhead. |
+| **Priority scheduling** (`0015`) | Short-class **TTFT p99 37× lower** (20.96 → 0.57 s) | FCFS is **class-blind** (both classes wait ~21 s); priority *redistributes* the tail (+37% long-class, −5% throughput). It buys latency fairness, not capacity. |
+| **Tensor-parallel sweep** (`0016`) | **Replicate past TP=2; a hard wall at TP=8** | The binding constraint is **`num_kv_heads` (4), not GPU count**: capacity scales super-linearly to TP=4, throughput/GPU falls −33%, and TP=8 is architecturally impossible (4 KV heads can't shard 8 ways). Custom all-reduce beats NCCL **24%** on decode. |
+
+![Tensor-parallel sweep: latency, capacity, efficiency vs TP](docs/plots/0016_tp_sweep/i-tp-sweep.png)
+
+*Tensor parallelism for a 3B model that already fits on one GPU: latency helps with a knee at TP=2,
+capacity scales super-linearly then hits a wall, and throughput-per-GPU falls — every axis says
+"replicate, don't shard."*
+
+---
+
+## How I work
+
+The point of this repo isn't the model — it's the method, which is the part that transfers to a real fleet:
+
+- **Predict, then measure.** Every experiment opens with a first-principles prediction — a committed,
+  unit-tested `predict_kv_cache.py` on the inference side, an explicit memory/roofline budget on the
+  training side (`0002`) — then measures against it. The prediction is a *gate*: when the
+  tensor-parallel cliff came in at 386 vs a predicted 390, that agreement is what let me trust the
+  super-linear scaling; and when a number *misses*, finding out why is the actual work.
+- **Control the confound.** Half these findings are a confound caught by holding one variable fixed —
+  most sharply in the [idle hunt](#a-representative-investigation-the-15-idle-that-wasnt-where-it-looked)
+  (a "cause" that a correct fix moved by zero) and in the [fp8 study](#a-representative-investigation-the-fp8-win-that-wasnt)
+  (a "win" that was a hidden kernel swap).
+- **Report the negatives.** fp8 was a wash on this hardware (`0013`); a provably-correct mask-sync fix recovered
+  nothing (`0003`); TP=8 doesn't run at all (`0016`); the all-reduce microbench never fully stabilized (so I bracketed
+  the comm cost rather than fake a precise number) (`0016`). A negative you can trust beats a positive you can't.
+- **Keep the rejected hypotheses.** The timelines include the wrong turns — including my *own*
+  predictions the measurement corrected (I predicted tensor parallelism would *hurt* decode latency; it
+  helps, because vLLM overlaps ~80% of the communication behind compute). The reasoning is the artifact.
+- **Trust the signal that can't be faked.** A silently-NaN'd run (`0005`) still logs and still shows
+  `Running`; a dead 8-GPU job (`0007`) shows `Running` for minutes. The authoritative signal was the
+  **infrastructure layer** (GPU power dropping ~40%; the orchestrator seeing the process exit), not the
+  application's own metrics. Watch the system, not the process's self-report.
+
+Treating **correctness as part of performance** — a fast number you can't defend isn't a result — is
+the through-line, on both tracks.
+
+---
+
+## A representative investigation: the 15% idle that wasn't where it looked
+
+The clearest instance on the **training** side, and the study the whole repo's thesis grew out of. A
+weak-scaling sweep showed **~15% of every training step was GPU idle** (~778 ms/step) — neither compute
+nor comm running. Two candidates, opposite outcomes:
+
+1. **The trace-prominent suspect.** A per-forward `find_packed_sequence_indices` runs an `.all()` on a
+   GPU bool, forcing a device→host sync every forward — fat and obvious in the profiler. I localized it
+   with `with_stack`, proved analytically it *always* returns `None` for our fixed-block inputs, and
+   short-circuited it. `create_causal_mask`: 638 µs → 127 µs. **Idle recovered: ~15 ms — inside the noise.**
+   A provably-correct fix to a real, every-forward sync moved the symptom by *nothing*: it stalls the
+   *host*, and the GPU's thousands-deep kernel backlog hides the stall completely.
+2. **The boring actual cause.** The idle gaps were `DataLoader.__next__` — a single-process generator
+   tokenizing on the fly (`num_workers=0`), ~568 ms/step, world-size-independent. Pre-tokenize offline +
+   4 workers: **idle 778 → 204 ms/step (−74%), step −~9% end-to-end.**
+
+The two fixes side by side *are* the lesson: effort spent finding a bug is uncorrelated with whether
+fixing it helps — only the measured wall-clock delta decides. (Same trap, other subsystem, as the
+[comm% metric](docs/incidents/incident_0004.md): *volume* 15–25%, *exposed* <2%.) Full write-up:
+[`incident_0003.md`](docs/incidents/incident_0003.md).
+
+![Per-step overlap decomposition: compute / exposed-comm / idle](docs/plots/scaling_perf_exp/step_decomposition.png)
+
+*The overlap decomposition (`analyze_traces.py`) that surfaced the idle bucket — the tool that separated
+"looks expensive" (trace self-time) from "is expensive" (exposed, on the critical path).*
+
+## A representative investigation: the fp8 win that wasn't
+
+The clearest instance of the thesis on the **inference** side. fp8 KV cache showed **+13% throughput**
+on the A100 — a clean win, ship it. Except:
+
+1. **Predicted** fp8 should help *capacity* (half-size KV → 2× the cliff) but be roughly throughput-
+   neutral, because the A100 has no native fp8 and must emulate it.
+2. The measured **+13% contradicted the prediction** — so either the model was wrong or something else moved.
+3. **Root cause:** enabling fp8 silently switches the attention backend (FlashAttention → FlashInfer).
+   The +13% was the *kernel swap*, not fp8.
+4. **Control:** ran bf16 on *both* backends. Backend effect **+12.9%**, fp8 effect **+0.2%**. The win
+   was real — and had nothing to do with fp8.
+
+The capacity prediction held (2× cliff), but was *masked* at the default batch-token budget — a second
+layer of "the prominent number isn't the binding one." Full write-up:
+[`incident_0013.md`](docs/incidents/incident_0013.md).
+
+![fp8 throughput decomposition: backend swap vs fp8 proper](docs/plots/0013_fp8/i-fp8-mu-decomposition.png)
+
+*The μ decomposition isolating where the "+13% fp8 win" actually came from — a FlashInfer-vs-FlashAttention
+backend swap (+12.9%), not fp8 (+0.2%). The control that turned a shippable false positive into a negative.*
+
+---
+
+## Training track
+
+Distributed-training reliability and performance on FSDP2 (`fsdp_version=2`, `fully_shard`) via HF
+Trainer + Accelerate, 8×A100, continued pretraining of SmolLM3-3B (weights untied: ~3.26B, check `0001`)
+on FineWeb-Edu. Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experiment_log.md).
+
+**Campaign write-ups** — the narrative layer the incidents distill into (predict → measure → gate, with honest scorecards):
+- [`memory_throughput_results.md`](docs/memory_throughput_results.md) — activation checkpointing vs the batch-size ceiling, and when the recompute tax pays for itself (companion to `0002`)
+- [`scaling_comm_results.md`](docs/scaling_comm_results.md) — weak-scaling 1→8 GPUs (near-linear, ~46% MFU plateau) and the exposed-comm metric correction (`0003`/`0004`)
+
+**Bring-up & performance**
+- `0001` — FSDP2 can't shard SmolLM3's tied embed/lm_head through the Trainer (root cause: the Trainer
+  builds the optimizer *before* sharding; the raw reference loop trains the same tied model fine — so
+  it's the integration layer, not FSDP2)
+- `0002` — activation-memory budget & the checkpointing tradeoff (predict-then-measure; the SwiGLU-MLP bound)
+- `0003` — the ~15% GPU-idle hunt: dataloader starvation, and the sync that looked guilty but wasn't
+- `0004` — `comm%` volume is an untrustworthy metric; report exposed communication instead
+
+**Fault injection & fault tolerance** — every fault is an off-by-default flag, A/B'd against a clean baseline
+- `0005` — a NaN that doesn't crash: the zombie run and the GPU-power-draw detection signal
+- `0006` — one slow rank taxes all eight: the straggler and the synchronous collective
+- `0007` — killing a rank mid-step: the cascade, the monitoring blind spot, and a verified DCP resume
+- `0008` — a corrupted batch, a device-side assert, and an async traceback that lies
+
+**Tooling** (reusable and tested — **42 tests**)
+- **`train.py`** — Trainer + FSDP2 continued-pretraining, with the fault-injection harness
+  (`nan_loss` / `corrupt_batch` / `straggler` / `corrupt_ckpt` / `kill_rank`, each a flag, default off).
+- **`verify_fsdp2.py`** — a minimal raw `fully_shard` loop (no Trainer, no injection) for differential
+  diagnosis: reproduces under it → FSDP2/config; doesn't → the Trainer integration layer.
+- **`pretokenize.py`** — offline FineWeb-Edu packing into fixed 2048-token blocks (the `0003` fix).
+- **`evaluation/analyze_traces.py`** — overlap decomposition (compute / exposed-comm / idle),
+  GPU-kernel-only `comm%` with calibration, per-call collective stats — the `0003`/`0004` apparatus.
+- **`evaluation/run_metrics.py`** — tokens/s, MFU, step-time breakdown from run logs.
+
+W&B project (training curves + fault markers): [wandb.ai/zh-shize-engineer/llm-infra-lab](https://wandb.ai/zh-shize-engineer/llm-infra-lab)
+
+---
+
+## Inference track
+
+Serving performance on vLLM 0.14.0 (V1 engine) — `HuggingFaceTB/SmolLM3-3B` via the Transformers
+backend, A100-SXM4-40GB: a single-GPU characterization, an optimization pass, then a multi-GPU study.
+Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experiment_log.md).
+
+**Campaign write-up** — the narrative layer over the optimization pass (predict → measure → gate, with an honest scorecard):
+- [`vllm_serving_optimization_campaign_results.md`](docs/vllm_serving_optimization_campaign_results.md) — four interventions over `0013`–`0015` (fp8, prefix caching, priority), and why the flashy knob lost while the boring one won ~3×
+
+**Single-GPU characterization** — the baseline everything is measured against
+- `0009` — KV-cache cliff & the roofline model (the GQA trap; cliff predicted within 1–3%)
+- `0010` — block size & paged-KV fragmentation (an honest negative: the knob barely moves)
+- `0011` — sustained throughput (μ), stability, and the coordinated-omission validity gate
+- `0012` — prefill/decode interference and the `max_num_batched_tokens` → SLA frontier
+
+**Optimization pass**
+- `0013` — fp8 KV cache: the win that wasn't (where I expected it)
+- `0014` — prefix caching (APC): the clean three-axis win, and why TTFT floors at the ridge
+- `0015` — priority scheduling: protecting the short class, and pricing it
+
+**Tier-2: multi-GPU**
+- `0016` — tensor-parallel degree sweep: replicate past 2, the `num_kv_heads` wall at 8
+
+**Tooling** (reusable and tested — **120 tests**)
+- **`predict_kv_cache.py`** — first-principles predictor: GQA-correct KV sizing, the memory cliff,
+  roofline step-time, prefix-caching TTFT, and the tensor-parallel sweep (per-GPU memory + a
+  measured-comm term with KV-head-replication modeling).
+- **`serve.sh`** — the vLLM launch matrix (single-GPU and tensor-parallel), every cell reproducible
+  from its recorded preflight.
+- **`loadgen/`** — open/closed-loop load generation with a dispatch-slip (coordinated-omission) guard,
+  per-class metrics, and streaming ITL/TTFT capture.
+- **`scrape_metrics.py`** — `/metrics` time-series scraper for the cliff/preemption signal.
+- **`evaluation/allreduce_bench.py`** — CUDA-event-timed NVLink all-reduce microbench (median-of-trials).
+
+---
+
+## Reproduce
+
+```bash
+# 0. Environment
+git clone https://github.com/zh-shize/llm-infra-lab && cd llm-infra-lab
+pip install -r requirements.txt      # pinned lock; see the file's header for the CUDA-wheel note
+pytest                               # 162 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
+
+# 1. Training — clean baseline first, then flip one fault flag (A/B against the baseline):
+accelerate launch --num_processes 8 training/train.py \
+    --config training/configs/fsdp2.yaml --fault none
+accelerate launch --num_processes 8 training/train.py \
+    --config training/configs/fault.yaml --fault straggler --at-step 50
+
+# 2. Observability stack (on the node)
+cd infra/observability && docker compose up -d   # Grafana: 3000, Prometheus: 9090
+cd ../../
+
+# 3. Inference — predict, then serve, then measure (single-GPU cliff example):
+# 3.1 Predict KV-cache / throughput-cliff / roofline etc.
+python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
+    --prompt-len 2000 --output-len 250 --max-num-seqs 512
+
+# 3.2 Launch vLLM with single GPU
+BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single
+# Or Launch vLLM with TP on multiple GPUs
+export TP=2 # <- set to 1/2/4/8
+BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh tp $TP
+
+# 3.3 Scrape vLLM's Prometheus /metrics
+python inference/scrape_metrics.py --tag cliff --out cliff_scrape.csv 
+# 3.4 Start async load generator
+python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 \
+    --duration 60 --prompt-len 2000 --output-len 250 --model smollm3-3b \
+    --tag cliff --out-prefix cliff
+```
+
+The pure-Python predictor and the full test suite run anywhere; serving and training need the Linux +
+CUDA node (`pip install "torch==2.12.1" --index-url https://download.pytorch.org/whl/cu130`, then
+`pip install "vllm==0.14.0"`). Exact per-run commands and versions are in
+[`experiments/experiment_log.md`](experiments/experiment_log.md).
+
+**Stack:** vLLM 0.14.0 (V1), PyTorch 2.12.1 / CUDA 13.0, FSDP2 (`fully_shard`),
+`HuggingFaceTB/SmolLM3-3B` (36 layers, 4 KV heads, GQA), A100 40/80 GB (SXM4). The model is a *fixed substrate
+for studying the systems* — small enough to iterate cheaply and to make memory-bound effects (the KV
+cliff, the activation wall) measurable on a single card.
+
+---
+
+## Project layout
 
 ```
 llm-infra-lab/
 ├── PROJECT_PLAN.md                  # phases, failure catalog, metrics spec, compute runbook
 ├── docs/
-│   ├── lab-notebook.md              # the running narrative the write-ups distill from
+│   ├── lab_notebook.md              # raw working log — session notes + environment setup (rough)
 │   ├── incidents/                   # one postmortem per failure (symptom→root cause→fix→lesson)
+│   ├── *_results.md                 # scaling, memory/throughput, and serving-campaign write-ups
 │   └── plots/                       # the figures (throughput-vs-concurrency, MFU, roofline, …)
 ├── training/
 │   ├── train.py                     # continued pretraining: Trainer + FSDP2 + fault-injection harness
 │   ├── verify_fsdp2.py              # minimal raw fully_shard loop — differential diagnosis
-│   ├── configs/                     # dryrun.yaml (1-GPU smoke test); fsdp2.yaml (the 8×GPU run)
-│   └── evaluation/                  # scripts to analyze performance test results.
+│   ├── pretokenize.py               # offline FineWeb-Edu packing → fixed 2048-token blocks
+│   ├── configs/                     # dryrun.yaml (1-GPU smoke); fsdp2.yaml (8×GPU); fault.yaml
+│   └── evaluation/                  # trace overlap decomposition, run metrics, comm% analysis
 ├── inference/
 │   ├── loadgen/loadgen.py           # async load generator: streaming TTFT/ITL/TPOT, open & closed loop
-│   ├── predict_kv_cache.py          # Analytical KV-cache and throughput-cliff predictor for vLLM serving
-│   ├── scrape_metrics.py            # Scrape vLLM's Prometheus /metrics endpoint into a CSV during a load test.
-│   └── evaluation/                  # scripts to analyze inference performance test results.
+│   ├── predict_kv_cache.py          # first-principles KV-cache / throughput-cliff / roofline predictor
+│   ├── scrape_metrics.py            # scrape vLLM's Prometheus /metrics into CSV during a load test
+│   └── evaluation/                  # cliff/burst/interference/TP analysis + every figure's plot script
 ├── infra/
 │   └── observability/               # docker-compose: dcgm-exporter + Prometheus + Grafana
 ├── experiments/
-│    └── experiment_log.md           # one row per run; compute cost ledger
-└── tests/                           # unit and integration tests
+│   └── experiment_log.md            # per-run ledger: config, exact command, stack versions, metrics, W&B IDs, cost
+└── tests/                           # 162 unit + integration tests
 ```
 
-## Quickstart
-
-```bash
-# 0. Environment
-pip install "numpy<2" "transformers>=4.53" accelerate datasets torch wandb pyyaml aiohttp vllm deepspeed pytest
-wandb login
-
-# 1. Single-GPU dry run — prove a clean baseline BEFORE renting the node
-accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none
-
-# 2. Differential-diagnosis reference loop (multi-GPU)
-torchrun --nproc_per_node=8 training/verify_fsdp2.py --steps 50
-
-# 3. The 8×A100 run (copy dryrun.yaml -> fsdp2.yaml and scale up first)
-accelerate launch --num_processes 8 training/train.py --config training/configs/fsdp2.yaml --fault none
-#    inject a fault by flipping one flag, e.g.:  --fault nan_loss
-
-# 4. Observability stack (on the node)
-cd infra/observability && docker compose up -d   # Grafana :3000, import dashboard 12239
-
-# 5. Serve + load test (saturation curve)
-vllm serve HuggingFaceTB/SmolLM3-3B-Base --port 8000
-python inference/loadgen/loadgen.py --mode closed --concurrency 1,2,4,8,16,32,64 --out docs/plots/sweep.csv
-
-# 6. Prefill/decode kernel timeline (view trace in Perfetto)
-VLLM_TORCH_PROFILER_DIR=./vllm_traces python inference/profile_prefill_decode.py
-```
-
-### Run test suits
-
-```bash
-pytest tests/ -v
-```
-
-## Experiments
-
-- **Training bring-up & scaling** — FSDP2 across 1→8 GPUs; MFU optimization (comm- vs compute-bound), sharding-strategy and activation-checkpointing sweeps, FSDP2 vs DeepSpeed ZeRO-3, fault-tolerant resume from a sharded checkpoint after a killed rank.
-- **Inference saturation** — throughput vs concurrency with the KV-cache knee; TTFT/ITL/TPOT percentiles; tensor-parallel degree sweep.
-- **Prefill vs decode** — a single annotated kernel timeline showing prefill is compute-bound and decode is memory-bandwidth-bound, with the PagedAttention cost called out and verified against the A100 roofline.
-- **Tail at scale** — N vLLM instances behind nginx; latency injected into one; cluster p50/p95/p99 measured under round-robin vs `least_conn` vs passive ejection. The distributed-systems punchline applied to LLM serving.
-
-## Methodology notes
-
-- **Organic vs induced.** Failures hit for real (didn't know the answer up front) are tagged separately from deliberately injected ones. The honesty is the point — "this broke on its own and I tracked it down" is the valuable part.
-- **Toggle + A/B.** Faults are gated behind flags, off by default; every injection is compared against an otherwise-identical clean run, so any delta is unambiguously the injection rather than a harness bug.
-- **Closed vs open loop.** The saturation curve uses closed-loop load; the tail experiment uses open-loop (Poisson arrivals) to avoid coordinated omission and surface true tail latency.
-- **FSDP2, not FSDP1.** FSDP1 is deprecated; the raw `verify_fsdp2.py` loop exists to bisect bugs in the (newer) Trainer↔Accelerate↔FSDP2 integration from bugs in the configuration or the injection.
+---
 
 ## Cost
 
-Total compute: **$`<…>`** across `<N>` bursts (see [`experiments/experiment_log.md`](experiments/experiment_log.md), number is pending). The cluster was provisioned only while actively in use and torn down immediately after each burst.
+**$382 total compute** across three metered bursts (8×A100 by the hour on Lambda; on-demand, no spot),
+logged per-run in [`experiments/experiment_log.md`](experiments/experiment_log.md). The cluster was
+provisioned only while actively in use and torn down immediately after each burst — the whole
+training + inference study, 16 incidents deep, cost less than a mid-range GPU. Frugality is a result too.
+
+---
+
+## Scope & honest limitations
+
+This is a **single-model, single-node, rented-GPU testbed.** The value is **depth of methodology** —
+roofline analysis, controlled experiments, cross-layer root-cause, quantified results — **not
+production scale.** Caveats, stated up front because a reviewer will infer them anyway:
+
+- **One model** (SmolLM3-3B). On inference, the **Transformers backend** inflates absolute latencies
+  ~1.7×, so every serving claim is a **ratio or a shape**, never an absolute ms across backends.
+- **Single runs** per configuration — effects are large and cleanly ordered, but there are no error bars.
+- **Faults are induced, not field-observed.** The training failures (silent NaN, straggler, killed rank,
+  corrupt batch / checkpoint) are deliberate off-by-default injections A/B'd against a clean baseline —
+  reproducible by design, but not sampled from production incidents.
+- **Short training runs.** Continued-pretraining is ~1,000 steps as a *systems substrate*, not trained to
+  convergence — loss is a systems signal here, not a model-quality result; no quality claims are made.
+- **A100-specific.** The 40 GB card was chosen deliberately (it makes the memory cliff / activation
+  wall bind and keeps costs low); newer hardware with native fp8 / faster interconnect would shift
+  several conclusions, and the write-ups say where.
+- **Not a fleet.** No multi-node, no production traffic. The methods are built to *scale to* that; the
+  measurements here don't claim to *be* that.
+
+---
+
+## About
+
+Portfolio for infrastructure / performance engineering on LLM systems — the training and serving stack,
+operated and debugged end-to-end. Built by a distributed-systems & infrastructure engineer (11 years,
+backend + infra) moving into AI infra.
+
+**Shize Zhang** · [LinkedIn](https://www.linkedin.com/in/shize-zhang/) · [zh.shize.engineer@gmail.com](mailto:zh.shize.engineer@gmail.com) · [W&B: llm-infra-lab](https://wandb.ai/zh-shize-engineer/llm-infra-lab)
+
+License: [MIT](LICENSE).
