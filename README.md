@@ -229,7 +229,7 @@ pip install -r requirements-train.txt   # installs torch==2.12.1 (CUDA) with the
 python training/pretokenize.py --model HuggingFaceTB/SmolLM3-3B-Base \
     --seq-len 2048 --target-blocks 10000 --out ./data/fineweb_packed_2048
 
-# 1.3 Tigger the training run: clean baseline first, then flip one fault flag (A/B against the baseline):
+# 1.3 Trigger the training run: clean baseline first, then flip one fault flag (A/B against the baseline):
 WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none
 accelerate launch --num_processes 8 training/train.py \
     --config training/configs/fsdp2.yaml --fault none
