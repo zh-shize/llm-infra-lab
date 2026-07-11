@@ -287,7 +287,7 @@ llm-infra-lab/
 │   ├── lab_notebook.md              # raw working log — session notes + environment setup (rough)
 │   ├── incidents/                   # one postmortem per failure (symptom→root cause→fix→lesson)
 │   ├── *_results.md                 # scaling, memory/throughput, and serving-campaign write-ups
-│   └── plots/                       # the figures (throughput-vs-concurrency, MFU, roofline, …)
+│   └── plots/                       # every figure + a README index mapping each to its plot script
 ├── training/
 │   ├── train.py                     # continued pretraining: Trainer + FSDP2 + fault-injection harness
 │   ├── verify_fsdp2.py              # minimal raw fully_shard loop — differential diagnosis
