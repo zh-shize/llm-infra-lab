@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-plot_40GB_memory_throughtput.py — the 40GB three-config memory/throughput figure for incident 0002.
+plot_40GB_memory_throughput.py — the 40GB three-config memory/throughput figure for incident 0002.
 
 This is a GROUPED BAR chart, not a line plot, on purpose: the three configs differ in more than one
 variable (batch size AND checkpointing), and one of them OOMs. Bars present them as three discrete
