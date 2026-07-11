@@ -1,0 +1,15 @@
+# ---------------------------------------------------------------------------
+# llm-infra-lab — SERVING stack lock (Linux + CUDA A100 node, its own venv).
+#
+# vLLM 0.14 (V1 engine) pins transformers<5,>=4.56 and brings its own torch —
+# mutually exclusive with the training stack. Never install this and
+# requirements-train.txt in one env.
+#
+# Setup (vLLM pulls in its own matching torch build — no separate torch step needed):
+#     python -m venv .venv-serve && source .venv-serve/bin/activate
+#     pip install -r requirements-serve.txt
+# If your node needs a specific CUDA torch, install it first from the matching wheel index, e.g.
+#     --index-url https://download.pytorch.org/whl/cu130
+# ---------------------------------------------------------------------------
+-r requirements.txt
+vllm==0.14.0

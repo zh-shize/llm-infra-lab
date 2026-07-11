@@ -16,19 +16,27 @@ keywords = [
 ]
 
 # Abstract dependencies (floors matching the locked toolchain).
-# requirements.txt is the authoritative, fully-pinned reproduction lock.
+# requirements*.txt are the authoritative, fully-pinned reproduction locks.
+# NOTE: `train` and `serve` are mutually exclusive — vLLM 0.14 pins transformers<5 while the
+# training stack runs transformers 5.x. Install ONE extra per venv, never both.
 dependencies = [
-  "torch>=2.12.1",
-  "transformers>=5.12.1",
-  "numpy<2",     # training stack (CUDA node) requires numpy<2; see requirements.txt
   "PyYAML>=6.0",
   "aiohttp>=3.11",
   "matplotlib>=3.9",
 ]
 
 [project.optional-dependencies]
-train = ["accelerate>=1.14", "datasets>=5.0", "wandb>=0.27", "deepspeed>=0.19"]
-serve = ["vllm>=0.14"]     # Linux + CUDA node
+# training node, own venv — transformers 5.x, incompatible with `serve`
+train = [
+  "torch>=2.12.1",
+  "transformers>=5.12.1",
+  "accelerate>=1.14",
+  "datasets>=5.0",
+  "wandb>=0.27",
+  "deepspeed>=0.19",
+  "numpy<2",
+]
+serve = ["vllm>=0.14"]     # serving node, own venv — vLLM pins transformers<5 and its own torch
 dev   = ["pytest>=9.0"]
 
 [project.urls]

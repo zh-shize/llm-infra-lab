@@ -162,7 +162,7 @@ on FineWeb-Edu. Run ledger + per-run cost: [`experiments/experiment_log.md`](exp
 - `0007` — killing a rank mid-step: the cascade, the monitoring blind spot, and a verified DCP resume
 - `0008` — a corrupted batch, a device-side assert, and an async traceback that lies
 
-**Tooling** (reusable and tested — **42 tests**)
+**Tooling** (reusable and tested — **38 tests**)
 - **`train.py`** — Trainer + FSDP2 continued-pretraining, with the fault-injection harness
   (`nan_loss` / `corrupt_batch` / `straggler` / `corrupt_ckpt` / `kill_rank`, each a flag, default off).
 - **`verify_fsdp2.py`** — a minimal raw `fully_shard` loop (no Trainer, no injection) for differential
@@ -217,10 +217,14 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 ```bash
 # 0. Environment
 git clone https://github.com/zh-shize/llm-infra-lab && cd llm-infra-lab
-pip install -r requirements.txt      # pinned lock; see the file's header for the CUDA-wheel note
+python -m venv .venv && source .venv/bin/activate   # isolate from system / --user packages
+pip install -r requirements.txt      # base lock: predictor, loadgen, trace analysis, tests (CPU-only)
 pytest                               # 158 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
 
-# 1. Training — clean baseline first, then flip one fault flag (A/B against the baseline):
+# 1. Training — its OWN venv (transformers 5.x; incompatible with the serving stack in step 3):
+python -m venv .venv-train && source .venv-train/bin/activate
+pip install -r requirements-train.txt   # installs torch==2.12.1 (CUDA) with the training stack
+# clean baseline first, then flip one fault flag (A/B against the baseline):
 accelerate launch --num_processes 8 training/train.py \
     --config training/configs/fsdp2.yaml --fault none
 accelerate launch --num_processes 8 training/train.py \
@@ -230,7 +234,10 @@ accelerate launch --num_processes 8 training/train.py \
 cd infra/observability && docker compose up -d   # Grafana: 3000, Prometheus: 9090
 cd ../../
 
-# 3. Inference — predict, then serve, then measure (single-GPU cliff example):
+# 3. Inference — its OWN venv (vLLM 0.14 pins transformers <5; incompatible with training):
+python -m venv .venv-serve && source .venv-serve/bin/activate
+pip install -r requirements-serve.txt   # vLLM pulls in its matching torch build
+# predict, then serve, then measure (single-GPU cliff example):
 # 3.1 Predict KV-cache / throughput-cliff / roofline etc.
 python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
     --prompt-len 2000 --output-len 250 --max-num-seqs 512
@@ -249,10 +256,13 @@ python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 \
     --tag cliff --out-prefix cliff
 ```
 
-The pure-Python predictor and the full test suite run anywhere; serving and training need the Linux +
-CUDA node (`pip install "torch==2.12.1" --index-url https://download.pytorch.org/whl/cu130`, then
-`pip install "vllm==0.14.0"`). Exact per-run commands and versions are in
-[`experiments/experiment_log.md`](experiments/experiment_log.md).
+The pure-Python predictor and the full test suite run anywhere (`requirements.txt`, no GPU). **Training
+and serving each get their own venv on the Linux + CUDA node** — they are mutually exclusive because
+vLLM 0.14 pins `transformers<5` while the training stack runs `transformers==5.12.1`
+(`requirements-train.txt` vs `requirements-serve.txt`). The A100 node supplied a CUDA-enabled `torch`
+through plain `pip` (and vLLM pulls its own); if yours doesn't, install the matching CUDA wheel from
+[download.pytorch.org](https://download.pytorch.org/whl/cu130) first. Exact per-run commands and
+versions are in [`experiments/experiment_log.md`](experiments/experiment_log.md).
 
 **Stack:** vLLM 0.14.0 (V1), PyTorch 2.12.1 / CUDA 13.0, FSDP2 (`fully_shard`),
 `HuggingFaceTB/SmolLM3-3B` (36 layers, 4 KV heads, GQA), A100 40/80 GB (SXM4). The model is a *fixed substrate
