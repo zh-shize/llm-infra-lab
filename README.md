@@ -106,8 +106,8 @@ nor comm running. Two candidates, opposite outcomes:
 
 The two fixes side by side *are* the lesson: effort spent finding a bug is uncorrelated with whether
 fixing it helps — only the measured wall-clock delta decides. (Same trap, other subsystem, as the
-[comm% metric](docs/incidents/incident_0004.md): *volume* 15–25%, *exposed* <2%.) Full write-up:
-[`incident_0003.md`](docs/incidents/incident_0003.md).
+[comm% metric](docs/incidents/incident_0004_comm_metric.md): *volume* 15–25%, *exposed* <2%.) Full write-up:
+[`incident_0003_gpu_idle.md`](docs/incidents/incident_0003_gpu_idle.md).
 
 ![Per-step overlap decomposition: compute / exposed-comm / idle](docs/plots/scaling_perf_exp/step_decomposition.png)
 
@@ -129,7 +129,7 @@ on the A100 — a clean win, ship it. Except:
 
 The capacity prediction held (2× cliff), but was *masked* at the default batch-token budget — a second
 layer of "the prominent number isn't the binding one." Full write-up:
-[`incident_0013.md`](docs/incidents/incident_0013.md).
+[`incident_0013_fp8_kv_cache.md`](docs/incidents/incident_0013_fp8_kv_cache.md).
 
 ![fp8 throughput decomposition: backend swap vs fp8 proper](docs/plots/0013_fp8/i-fp8-mu-decomposition.png)
 
