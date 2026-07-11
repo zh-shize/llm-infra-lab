@@ -17,7 +17,7 @@ python inference/evaluation/plot_burst.py \
     --run "10s burst=i2_burst10_requests.csv:60:70" \
     --run "20s burst=i2_burst_20_requests.csv:60:80" \
     --title "I-2 burst recovery: super-linear drain" \
-    --out docs/plots/0011_brust_recovery/i2-burst-recovery.png
+    --out docs/plots/0011_burst_recovery/i2-burst-recovery.png
 """
 from __future__ import annotations
 

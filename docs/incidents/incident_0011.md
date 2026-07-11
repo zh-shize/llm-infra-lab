@@ -213,7 +213,7 @@ Honest limitations:
 
 - Data: `i2_mu_*` (gate #1, μ), `i2_decouple_*` (validity gate), `i2_sweep_*` (Run A stability sweep), `i2_burst10_*` (10 s burst), `i2_burst_20_*` (20 s burst) — each `{summary,requests,metrics/scrape}.csv` (Not included in the repo)
 - Plot(s):
-  - `docs/plots/0011_brust_recovery/i2-burst-recovery.png` (the two TTFT-vs-time decay curves — super-linear recovery);
-  - `docs/plots/0011_brust_recovery/i2-stability-curve.png` (TTFT-P99 vs λ knee, from `plot_sweeps.py` on `i2_sweep_summary.csv`)
+  - `docs/plots/0011_burst_recovery/i2-burst-recovery.png` (the two TTFT-vs-time decay curves — super-linear recovery);
+  - `docs/plots/0011_burst_recovery/i2-stability-curve.png` (TTFT-P99 vs λ knee, from `plot_sweeps.py` on `i2_sweep_summary.csv`)
 - Related config / commit: `inference/loadgen/loadgen.py` (open-loop, `--rate-sweep`, `--rate-schedule`, P999, slip validity gate), `inference/evaluation/analyze_burst.py` (recovery + implied μ_drain), `inference/evaluation/plot_sweeps.py`, `inference/evaluation/plot_burst.py`, `inference/scrape_metrics.py`
 - Related incidents: #0009 (the KV cliff and the bandwidth bound that sets μ here); #0010 (fragmentation, same workload)

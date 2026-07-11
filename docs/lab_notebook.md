@@ -154,9 +154,6 @@ Index of postmortems in `docs/incidents/`:
 - [ ] `0016-Tensor parallelism for a model that fits on one GPU: diminishing latency, super-linear capacity, and a hard wall at TP=8` - [incident_0016](./incidents/incident_0016.md)
 
 ## Plots
-Index of figures in `docs/plots/`:
-- [ ] throughput vs concurrency (the headline)
-- [ ] TTFT / ITL percentiles vs concurrency
-- [ ] KV-cache utilization vs concurrency
-- [ ] MFU & throughput vs #GPUs
-- [ ] FSDP2 vs ZeRO-3 memory/throughput
+
+Figure index moved to [`plots/README.md`](./plots/README.md) — every figure mapped to the script
+(or Grafana/trace capture) that produces it. GitHub renders it when you open the `docs/plots/` folder.
