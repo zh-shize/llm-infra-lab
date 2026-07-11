@@ -6,7 +6,7 @@ root-causes the gap, and quantifies the fix.**
 
 Two co-equal tracks: **training reliability & performance** and **serving performance**.
 
-**16 incident write-ups · 3 Campaign write-ups · 162 tests · 8×A100 (40/80 GB, SXM4) · FSDP2 + vLLM 0.14 (V1) · SmolLM3-3B · $382 total compute**
+**16 incident write-ups · 3 Campaign write-ups · 158 tests · 8×A100 (40/80 GB, SXM4) · FSDP2 + vLLM 0.14 (V1) · SmolLM3-3B · $382 total compute**
 
 > **Recurring finding — the thesis of this repo:** *the prominent cost is rarely the binding one.*
 > The big number in a trace, the flashy resource, the obvious knob — rarely the thing that actually
@@ -218,7 +218,7 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 # 0. Environment
 git clone https://github.com/zh-shize/llm-infra-lab && cd llm-infra-lab
 pip install -r requirements.txt      # pinned lock; see the file's header for the CUDA-wheel note
-pytest                               # 162 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
+pytest                               # 158 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
 
 # 1. Training — clean baseline first, then flip one fault flag (A/B against the baseline):
 accelerate launch --num_processes 8 training/train.py \
@@ -286,7 +286,7 @@ llm-infra-lab/
 │   └── observability/               # docker-compose: dcgm-exporter + Prometheus + Grafana
 ├── experiments/
 │   └── experiment_log.md            # per-run ledger: config, exact command, stack versions, metrics, W&B IDs, cost
-└── tests/                           # 162 unit + integration tests
+└── tests/                           # 158 unit + integration tests
 ```
 
 ---
