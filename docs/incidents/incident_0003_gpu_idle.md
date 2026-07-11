@@ -5,7 +5,7 @@
 | **ID** | 0003 |
 | **Date** | 2026-06-21 (investigated 06-17 → 06-21) |
 | **Area** | training · profiling / host-sync / dataloader |
-| **Severity** | perf (~15% of step time; not run-blocking) — RESOLVED (idle −74%, step −~9%) |
+| **Severity** | perf (\~15% of step time; not run-blocking) — RESOLVED (idle −74%, step −\~9%) |
 | **Organic or Induced** | Organic — emerged from the weak-scaling sweep |
 | **Environment** | SmolLM3-3B-Base (untied, ~3.26B), bf16, FSDP2 `full_shard` (`fsdp_version=2`, `reshard_after_forward=True`, ckpt OFF), world size 8 · torch 2.12.1+cu130 · CUDA 13.0 · NCCL 2.29.7 · transformers 5.12.1 · accelerate 1.14.0. Investigation runs: 8×A100 80GB SXM4. Dataloader-fix A/B: 8×A100 **40GB** SXM4 (80GB node unavailable; peak mem ~37.9GB fits 40GB) (batch 2, accum 8, seq 2048). Localization runs: 1×A100 80GB, shrunk verify config (batch 1, accum 1, seq 1024). |
 
@@ -104,10 +104,10 @@ ratio), but it capped absolute throughput. Resolved: idle reduced 74%, step time
   vocab/index bug first — see incident #0005 — fixed before this run.)
 
 - `06-21 ~16:00` — **Validation, clean A/B on 8×A100 40GB** (80GB unavailable; same config, peak
-  ~37.9GB fits 40GB):
+  \~37.9GB fits 40GB):
   `trace_ws8_step40_without_dataloader_fix.json` (wandb run: `zh-shize-engineer/llm-infra-lab/ogjs69xt`) vs
   `…_with_dataloader_fix.json` (wandb run: `zh-shize-engineer/llm-infra-lab/piywnv34`). 
-  Result: idle **771.8 → 204.2 ms/step (−74%)**; step span **5312 → 4811 ms/step (−~9%)**. → **CONFIRMED:
+  Result: idle **771.8 → 204.2 ms/step (−74%)**; step span **5312 → 4811 ms/step (−\~9%)**. → **CONFIRMED:
   dataloader starvation was the idle. Resolved.**
   Cross-card check: the 40GB no-fix idle (771.8) reproduces the 80GB baseline (≈778) within noise,
   confirming the bubble is host-side and card-independent, so the 40GB A/B is valid.
@@ -228,7 +228,7 @@ read absolute times before concluding a second thing "got worse."
   `training/pretokenize.py` (offline packing → `save_to_disk`).
 - Trace data: `docs/incidents/evidences/0003_decomposition.csv` (trace analyze data by running 
   `training/analyze_traces.py` for all runs)
-- Plot(s): `docs/plots/ws8_step_decomposition.*` (compute / exposed-comm / idle, before vs after) — TODO.
+- Plot(s): `docs/plots/scaling_perf_exp/step_decomposition.png` (compute / exposed-comm / idle, before vs after).
 - Related: comm% volume-vs-exposed results writeup (`docs/scaling_comm_results.md`); sibling finding
   — LL-collective spin-wait makes comm% volume non-reproducible (candidate incident #0004); the
   pre-tokenize vocab/index-out-of-bounds bug surfaced as a device-side assert (incident #0005).

@@ -36,10 +36,11 @@ versus what looked like it did.
 | **Straggler under a sync collective** (`0006`) | One rank sleeping 3 s/step cut **whole-cluster throughput −31%** (52.4k→36.0k tok/s) and **MFU −13 pts** (41→28%) — *every* rank slowed, not just the sleeper | The **synchronous FSDP all-reduce is a barrier**: it runs at the speed of the slowest rank, so one degraded GPU taxes all eight. Memory unchanged — a pure timing coupling. The training-side twin of the inference straggler. |
 | **Kill a rank, verify the resume** (`0007`) | One rank's `os._exit` tore down all 8 (elastic all-or-nothing); **wandb showed `Running` for minutes** after death. Resume from the sharded **DCP checkpoint reproduced the pre-kill step exactly** (loss/grad_norm/lr identical) | **Liveness must be watched at the process/orchestrator layer, not the metrics layer** — wandb infers life from received data and lags by the heartbeat window. Proved correct restore (identical first step) vs expected FP-nonassociative drift; measured the **~110 s all-GPU stall** of a synchronous ~45 GB DCP save. |
 
-![Weak-scaling 1→8 GPUs: throughput and MFU](docs/plots/scaling_perf_exp/throughput_vs_gpus.png)
+![Comm volume (15–25%, noisy) vs exposed comm (≤2%) across 1→8 GPUs](docs/plots/scaling_perf_exp/comm_volume_vs_exposed.png)
 
-*Weak-scaling 1→8 GPUs: throughput scales near-linearly and MFU holds ~46% — but only after `0003`/`0004`
-corrected what the profiler was mismeasuring (host-side idle mistaken for communication cost).*
+*The profiler bills 15–25% of the step as "communication" (orange) — and it isn't even reproducible (the
+ws8 error bar is NCCL spin-wait jitter across 6 identical runs). Exposed, critical-path comm (blue) is
+≤2%. The prominent number isn't the binding one — [`0004`](docs/incidents/incident_0004_comm_metric.md).*
 
 ### Inference — vLLM 0.14 (V1)
 
@@ -101,8 +102,8 @@ nor comm running. Two candidates, opposite outcomes:
    A provably-correct fix to a real, every-forward sync moved the symptom by *nothing*: it stalls the
    *host*, and the GPU's thousands-deep kernel backlog hides the stall completely.
 2. **The boring actual cause.** The idle gaps were `DataLoader.__next__` — a single-process generator
-   tokenizing on the fly (`num_workers=0`), ~568 ms/step, world-size-independent. Pre-tokenize offline +
-   4 workers: **idle 778 → 204 ms/step (−74%), step −~9% end-to-end.**
+   tokenizing on the fly (`num_workers=0`), \~568 ms/step, world-size-independent. Pre-tokenize offline +
+   4 workers: **idle 778 → 204 ms/step (−74%), step −\~9% end-to-end.**
 
 The two fixes side by side *are* the lesson: effort spent finding a bug is uncorrelated with whether
 fixing it helps — only the measured wall-clock delta decides. (Same trap, other subsystem, as the
@@ -222,60 +223,66 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 
 ## Reproduce
 
+> **Three environments, and training & serving are mutually exclusive** — vLLM 0.14 pins
+> `transformers<5` while the training stack runs `transformers==5.12.1`, so each gets its own venv on
+> the Linux + CUDA node (`requirements-train.txt` vs `requirements-serve.txt`). The pure-Python
+> predictor and the full 181-test suite run anywhere, no GPU.
+
+### Environment — CPU tests · no GPU · ~2 min
+
 ```bash
-# 0. Environment
 git clone https://github.com/zh-shize/llm-infra-lab && cd llm-infra-lab
 python -m venv .venv && source .venv/bin/activate   # isolate from system / --user packages
-pip install -r requirements.txt      # base lock: predictor, loadgen, trace analysis, tests (CPU-only)
-pytest                               # 181 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
+pip install -r requirements.txt      # base lock: predictor, loadgen, trace analysis, tests
+pytest                               # 181 tests (CPU-only, no GPU)
+```
 
-# 1. Training
-# 1.1 Setup its OWN venv (transformers 5.x; incompatible with the serving stack in step 3):
+### Training — FSDP2 · 8×A100 (40/80 GB) · transformers 5.x
+
+```bash
 python -m venv .venv-train && source .venv-train/bin/activate
 pip install -r requirements-train.txt   # installs torch==2.12.1 (CUDA) with the training stack
-# 1.2 Pretokenize the FineWeb-Edu dataset
+
+# pretokenize FineWeb-Edu into fixed 2048-token blocks (once; the 0003 fix)
 python training/pretokenize.py --model HuggingFaceTB/SmolLM3-3B-Base \
     --seq-len 2048 --target-blocks 10000 --out ./data/fineweb_packed_2048
 
-# 1.3 Trigger the training run: clean baseline first, then flip one fault flag (A/B against the baseline):
-WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none
+# 1-GPU smoke test, then the 8-GPU baseline, then flip ONE fault flag (A/B against the baseline)
+WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py \
+    --config training/configs/dryrun.yaml --fault none
 accelerate launch --num_processes 8 training/train.py \
     --config training/configs/fsdp2.yaml --fault none
 accelerate launch --num_processes 8 training/train.py \
     --config training/configs/fault.yaml --fault straggler --at-step 50
+```
 
-# 2. Observability stack (on the node)
-cd infra/observability && sudo docker compose up -d   # Grafana: 3000, Prometheus: 9090
-cd ../../
+### Inference — vLLM 0.14 (V1) · 1×A100 (40 GB), 8× for TP · transformers <5
 
-# 3. Inference
-# 3.1 Setup its OWN venv (vLLM 0.14 pins transformers <5; incompatible with training):
+```bash
 python -m venv .venv-serve && source .venv-serve/bin/activate
 pip install -r requirements-serve.txt   # vLLM pulls in its matching torch build
-# predict, then serve, then measure (single-GPU cliff example):
-# 3.2 Predict KV-cache / throughput-cliff / roofline etc.
+
+# optional: DCGM + Prometheus + Grafana, to watch the cliff/preemption + GPU signals live
+cd infra/observability && sudo docker compose up -d && cd ../../   # Grafana :3000, Prometheus :9090
+
+# predict the cliff first, then serve, then measure (single-GPU example)
 python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
     --prompt-len 2000 --output-len 250 --max-num-seqs 512
 
-# 3.3 Launch vLLM with single GPU
+# serve on one GPU — or tensor-parallel across N
 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single
-# Or Launch vLLM with TP on multiple GPUs
-export TP=2 # <- set to 1/2/4/8
+export TP=2  # 1/2/4/8
 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh tp $TP
 
-# 3.4 Scrape vLLM's Prometheus /metrics
-python inference/scrape_metrics.py --tag cliff --out cliff_scrape.csv 
-# 3.5 Start async load generator
+# scrape /metrics, then drive load and measure
+python inference/scrape_metrics.py --tag cliff --out cliff_scrape.csv
 python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 \
     --duration 60 --prompt-len 2000 --output-len 250 --model smollm3-3b \
     --tag cliff --out-prefix cliff
 ```
 
-The pure-Python predictor and the full test suite run anywhere (`requirements.txt`, no GPU). **Training
-and serving each get their own venv on the Linux + CUDA node** — they are mutually exclusive because
-vLLM 0.14 pins `transformers<5` while the training stack runs `transformers==5.12.1`
-(`requirements-train.txt` vs `requirements-serve.txt`). The A100 node supplied a CUDA-enabled `torch`
-through plain `pip` (and vLLM pulls its own); if yours doesn't, install the matching CUDA wheel from
+**On `torch`:** the A100 node supplied a CUDA-enabled `torch` through plain `pip` (and vLLM pulls its
+own); if yours doesn't, install the matching CUDA wheel from
 [download.pytorch.org](https://download.pytorch.org/whl/cu130) first. Exact per-run commands and
 versions are in [`experiments/experiment_log.md`](experiments/experiment_log.md).
 
