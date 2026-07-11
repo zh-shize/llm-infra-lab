@@ -221,36 +221,43 @@ python -m venv .venv && source .venv/bin/activate   # isolate from system / --us
 pip install -r requirements.txt      # base lock: predictor, loadgen, trace analysis, tests (CPU-only)
 pytest                               # 158 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
 
-# 1. Training — its OWN venv (transformers 5.x; incompatible with the serving stack in step 3):
+# 1. Training
+# 1.1 Setup its OWN venv (transformers 5.x; incompatible with the serving stack in step 3):
 python -m venv .venv-train && source .venv-train/bin/activate
 pip install -r requirements-train.txt   # installs torch==2.12.1 (CUDA) with the training stack
-# clean baseline first, then flip one fault flag (A/B against the baseline):
+# 1.2 Pretokenize the FineWeb-Edu dataset
+python training/pretokenize.py --model HuggingFaceTB/SmolLM3-3B-Base \
+    --seq-len 2048 --target-blocks 10000 --out ./data/fineweb_packed_2048
+
+# 1.3 Tigger the training run: clean baseline first, then flip one fault flag (A/B against the baseline):
+WANDB_MODE=offline accelerate launch --num_processes 1 --use_fsdp training/train.py --config training/configs/dryrun.yaml --fault none
 accelerate launch --num_processes 8 training/train.py \
     --config training/configs/fsdp2.yaml --fault none
 accelerate launch --num_processes 8 training/train.py \
     --config training/configs/fault.yaml --fault straggler --at-step 50
 
 # 2. Observability stack (on the node)
-cd infra/observability && docker compose up -d   # Grafana: 3000, Prometheus: 9090
+cd infra/observability && sudo docker compose up -d   # Grafana: 3000, Prometheus: 9090
 cd ../../
 
-# 3. Inference — its OWN venv (vLLM 0.14 pins transformers <5; incompatible with training):
+# 3. Inference
+# 3.1 Setup its OWN venv (vLLM 0.14 pins transformers <5; incompatible with training):
 python -m venv .venv-serve && source .venv-serve/bin/activate
 pip install -r requirements-serve.txt   # vLLM pulls in its matching torch build
 # predict, then serve, then measure (single-GPU cliff example):
-# 3.1 Predict KV-cache / throughput-cliff / roofline etc.
+# 3.2 Predict KV-cache / throughput-cliff / roofline etc.
 python inference/predict_kv_cache.py --gpu-memory-gib 40 --util 0.9 --block-size 16 \
     --prompt-len 2000 --output-len 250 --max-num-seqs 512
 
-# 3.2 Launch vLLM with single GPU
+# 3.3 Launch vLLM with single GPU
 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh single
 # Or Launch vLLM with TP on multiple GPUs
 export TP=2 # <- set to 1/2/4/8
 BLOCK_SIZE=16 MAX_NUM_SEQS=512 MAX_MODEL_LEN=4096 GPU_UTIL=0.9 ./inference/serve.sh tp $TP
 
-# 3.3 Scrape vLLM's Prometheus /metrics
+# 3.4 Scrape vLLM's Prometheus /metrics
 python inference/scrape_metrics.py --tag cliff --out cliff_scrape.csv 
-# 3.4 Start async load generator
+# 3.5 Start async load generator
 python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 \
     --duration 60 --prompt-len 2000 --output-len 250 --model smollm3-3b \
     --tag cliff --out-prefix cliff
