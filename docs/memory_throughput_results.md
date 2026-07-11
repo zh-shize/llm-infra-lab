@@ -71,7 +71,7 @@ and batch 16 (75.85 GB, verified clean — no allocator retries) both fit.
 > activations (per-GPU, scale with batch × seq, dominated by the wide SwiGLU MLP) + ~5 GB buffers/overhead.
 > Since states + buffers ≈ 11.5 GB are fixed, the batch-driven differences in the table are almost entirely
 > activation memory — which is why checkpointing (which only touches activations) moves the numbers so much.
-> full budget derivation and the estimate-vs-measurement reconciliation: check [incident_0002.md](incidents/incident_0002.md#investigation-timeline)
+> full budget derivation and the estimate-vs-measurement reconciliation: check [incident_0002_activation_memory.md](incidents/incident_0002_activation_memory.md#investigation-timeline)
 
 ### Finding 3 — checkpointing never wins on 80GB
 

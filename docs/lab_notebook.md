@@ -79,15 +79,15 @@
   1. Run FSDP2 on 8 A100 (40GB SXM4) GPUs success.
   2. Tried two success runs: 1) batch 2 / accum 8 / activation checkpointing: off; 2) batch 4 / accum 4 / activation checkpointing: on
 - What did not worked:
-  1. First real 8-GPU launch crashed at FSDP initialization, due to model weight tying issue, check details in [incident_0001](incidents/incident_0001.md)
-  2. First try batch 4 / accum 4 / activation checkpointing: off, the run OOM'd almost immediately — crashing during the first forward/backward, check details in [incident_0002](incidents/incident_0002.md)
+  1. First real 8-GPU launch crashed at FSDP initialization, due to model weight tying issue, check details in [incident_0001](incidents/incident_0001_tied_embedding.md)
+  2. First try batch 4 / accum 4 / activation checkpointing: off, the run OOM'd almost immediately — crashing during the first forward/backward, check details in [incident_0002](incidents/incident_0002_activation_memory.md)
 
 ### Session 3 — 2026-06-17 - 2026-06-23 - Phase 2 Scaling Performance Tests + Memory and Throughput Tests
 - What I set up: Run Scaling Tests for num_processes 1/2/4/8 on A100 (80GB, SXM4) GPUs with profiler
 - Experiment results: check more details in [scaling_comm_results](./scaling_comm_results.md) and [memory_throughput_results](./memory_throughput_results.md)
 - What does not worked:
-  1. Found ~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003.md)
-  2. comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait. Check more details in [incident_0004](incidents/incident_0004.md)
+  1. Found ~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003_gpu_idle.md)
+  2. comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait. Check more details in [incident_0004](incidents/incident_0004_comm_metric.md)
 
 ### Session 4 — 2026-06-24 - Phase 2 Fault Injection Experiments
 - What I set up: Trigger nan_loss/straggler/kill_rank_and_recover/corrupted_batch faults on 8 x A100 (40GB, SXM4) GPUs and monitor signature and fix issues.
@@ -136,22 +136,22 @@
 
 ## Incidents
 Index of postmortems in `docs/incidents/`:
-- [ ] `0001-FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer` — [incident_0001](incidents/incident_0001.md)
-- [ ] `0002-Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff` — [incident_0002](incidents/incident_0002.md)
-- [ ] `0003-~15% per-step GPU idle: investigations and two fixes` - [incident_0003](incidents/incident_0003.md)
-- [ ] `0004-comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait` - [incident_0004](incidents/incident_0004.md)
-- [ ] `0005-A NaN that doesn't crash: the zombie run and a power-draw detection signal` - [incident_0005](./incidents/incident_0005.md)
-- [ ] `0006-One slow rank taxes all eight: the straggler and the synchronous collective` - [incident_0006](./incidents/incident_0006.md)
-- [ ] `0007-Killing a rank mid-step: the cascade, the monitoring blind spot, and a verified resume` - [incident_0007](./incidents/incident_0007.md)
-- [ ] `0008-A corrupted batch, a device-side assert, and a traceback that lies` - [incident_0008](./incidents/incident_0008.md)
-- [ ] `0009-KV-cache throughput cliff (and the bandwidth bound that hides it)` - [incident_0009](./incidents/incident_0009.md)
-- [ ] `0010-block_size barely moves the cliff (fragmentation at long sequences)` - [incident_0010](./incidents/incident_0010.md)
-- [ ] `0011-Tail latency, the stability threshold, and why burst recovery is super-linear` - [incident_0011](./incidents/incident_0011.md)
-- [ ] `0012-Prefill stalls decode: interference is a scheduling coupling, and chunked prefill redistributes it` - [incident_0012](./incidents/incident_0012.md)
-- [ ] `0013-fp8 KV cache: the bandwidth win Ampere emulates away, and the capacity win a second knob hides` - [incident_0013](./incidents/incident_0013.md)
-- [ ] `0014-Prefix caching: eliminating redundant prefill wins on three axes, and where the TTFT benefit floors` - [incident_0014](./incidents/incident_0014.md)
-- [ ] `0015-Head-of-line blocking: FCFS is class-blind, and priority scheduling redistributes the tail` - [incident_0015](./incidents/incident_0015.md)
-- [ ] `0016-Tensor parallelism for a model that fits on one GPU: diminishing latency, super-linear capacity, and a hard wall at TP=8` - [incident_0016](./incidents/incident_0016.md)
+- [ ] `0001-FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer` — [incident_0001](incidents/incident_0001_tied_embedding.md)
+- [ ] `0002-Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff` — [incident_0002](incidents/incident_0002_activation_memory.md)
+- [ ] `0003-~15% per-step GPU idle: investigations and two fixes` - [incident_0003](incidents/incident_0003_gpu_idle.md)
+- [ ] `0004-comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait` - [incident_0004](incidents/incident_0004_comm_metric.md)
+- [ ] `0005-A NaN that doesn't crash: the zombie run and a power-draw detection signal` - [incident_0005](./incidents/incident_0005_nan_loss.md)
+- [ ] `0006-One slow rank taxes all eight: the straggler and the synchronous collective` - [incident_0006](./incidents/incident_0006_straggler.md)
+- [ ] `0007-Killing a rank mid-step: the cascade, the monitoring blind spot, and a verified resume` - [incident_0007](./incidents/incident_0007_kill_rank.md)
+- [ ] `0008-A corrupted batch, a device-side assert, and a traceback that lies` - [incident_0008](./incidents/incident_0008_corrupt_batch.md)
+- [ ] `0009-KV-cache throughput cliff (and the bandwidth bound that hides it)` - [incident_0009](./incidents/incident_0009_kv_cache_cliff.md)
+- [ ] `0010-block_size barely moves the cliff (fragmentation at long sequences)` - [incident_0010](./incidents/incident_0010_block_size.md)
+- [ ] `0011-Tail latency, the stability threshold, and why burst recovery is super-linear` - [incident_0011](./incidents/incident_0011_burst_recovery.md)
+- [ ] `0012-Prefill stalls decode: interference is a scheduling coupling, and chunked prefill redistributes it` - [incident_0012](./incidents/incident_0012_interference.md)
+- [ ] `0013-fp8 KV cache: the bandwidth win Ampere emulates away, and the capacity win a second knob hides` - [incident_0013](./incidents/incident_0013_fp8_kv_cache.md)
+- [ ] `0014-Prefix caching: eliminating redundant prefill wins on three axes, and where the TTFT benefit floors` - [incident_0014](./incidents/incident_0014_prefix_caching.md)
+- [ ] `0015-Head-of-line blocking: FCFS is class-blind, and priority scheduling redistributes the tail` - [incident_0015](./incidents/incident_0015_priority_scheduling.md)
+- [ ] `0016-Tensor parallelism for a model that fits on one GPU: diminishing latency, super-linear capacity, and a hard wall at TP=8` - [incident_0016](./incidents/incident_0016_tp_sweep.md)
 
 ## Plots
 

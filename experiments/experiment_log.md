@@ -72,7 +72,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   1. The first try batch 4 accum 4 failed with OOM.
   2. Update to batch 2 accum 8, training run stables and successed 1000 steps.
 - **Incidents spawned:**
-  1. Check [incident_0001.md]: FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer.
+  1. Check [incident_0001_tied_embedding.md]: FSDP2 cannot shard SmolLM3's tied embed/lm_head weights through HF Trainer.
 - Cost:
   * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime: 115 mins (6878s).
   * Total cost: $15.92/hour / 60 * 115 mins = $30.51
@@ -101,7 +101,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   1. Previous run with batch 2 accum 8, training run stables and successed 1000 steps. Peak memory around 38GB, tight in 40GB GPU.
   2. This run with batch 4 accum 4, but activation checkpointing ON, training run stables and successed 1000 steps. Peak memory around 29.8GB, comfortable in 40GB GPU.
 - **Incidents spawned:**
-  1. Check [incident_0002.md]: Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff
+  1. Check [incident_0002_activation_memory.md]: Activation-memory OOM at batch 4 on 40GB cards, and the activation-checkpointing tradeoff
 - Cost:
   * 8xA100(40GB SXM4) rate at $15.92/hour. Total runtime: 106 min (6341s)
   * Total cost: %15.92 / 60 * 106 = $28.13
@@ -140,8 +140,8 @@ write-up, and the place you tally compute spend. Append; never overwrite.
   - ws4 run (`zh-shize-engineer/llm-infra-lab/1elf5qy9`): 29,388 tokens/sec · MFU 46.1% · peak mem/GPU ~42.94GB · step time 4.460s
   - ws8 run (`zh-shize-engineer/llm-infra-lab/rjfhzleb`): 58,645 tokens/sec · MFU 46% · peak mem/GPU ~37.94GB · step time 4.470s
 - **Observations:**
-  1. Running `analyze_trace.py` against trace file, seeing ~765 ms/step idel time, GPU is neighter compute or comm. -> Lead to `incident_0003.md`
-  2. The six ws8 run with same config give different comm vol% spanning **14.85% → 25.23%** — a ~1.7× swing on runs that move the exact same bytes -> Lead to `incident_0004.md`
+  1. Running `analyze_trace.py` against trace file, seeing ~765 ms/step idel time, GPU is neighter compute or comm. -> Lead to `incident_0003_gpu_idle.md`
+  2. The six ws8 run with same config give different comm vol% spanning **14.85% → 25.23%** — a ~1.7× swing on runs that move the exact same bytes -> Lead to `incident_0004_comm_metric.md`
 - **Incidents spawned:**
   - incident_0003: ~15% per-step GPU idle: investigations and two fixes
   - incident_0004: comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait
@@ -557,7 +557,7 @@ write-up, and the place you tally compute spend. Append; never overwrite.
         - `python inference/loadgen/loadgen.py --mode closed --concurrency 64,128,256,512 --duration 60 \
           --prompt-len 2000 --output-len 250 --shared-prefix-len 1536 --seed 0 \
           --model smollm3-3b --tag apc_on_ramp --out-prefix apc_on_ramp`
-  - #3 — mbt tuned to an SLA (Refer [incident_0012.md](../docs/incidents/incident_0012.md))
+  - #3 — mbt tuned to an SLA (Refer [incident_0012_interference.md](../docs/incidents/incident_0012_interference.md))
   - #4 — Queue policy: FCFS vs priority (stretch)
     - Same seeded two-class stream, run twice. FCFS must NOT send priority (vLLM errors on nonzero priority under FCFS); priority run sends it. Keep n=1 (loadgen default) — priority + n>1 crashes some 0.11.x builds.
     - `CLS='short:128:64:0:0.9,long:2000:512:1:0.1'`
