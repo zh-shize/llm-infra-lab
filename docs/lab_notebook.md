@@ -1,28 +1,16 @@
 # Lab Notebook — llm-infra-lab
 
-> The running narrative. Start it on day one and add to it every session. This is the raw material
-> the blog(s) get distilled from. Write for a future reader who wasn't there.
+> The raw running log for this project — session notes, environment setup, and the day-by-day
+> narrative the incident write-ups distill from. Written rough, for a reader who wants the full trail.
 
 ## Context
 - **Background:** distributed-systems / infra engineer moving into AI infra.
 - **Goal of this project:** demonstrate I can stand up, scale, break, diagnose, and fix the real
   production training (FSDP2) and serving (vLLM) stack — not toy reimplementations.
 - **Model:** `SmolLM3-3B-Base` · **Training mode:** continued pretraining (~1,000 steps on FineWeb-Edu, fresh optimizer + LR re-warmup) ·
-  **Hardware:** 8×A100 80GB (\<provider\>).
-- **Stack:** HF `Trainer` + FSDP2 (`fsdp_version=2`); faults via off-by-default flags, A/B'd against a clean baseline.
+  **Hardware:** 8×A100 (40/80 GB SXM4), Lambda Labs.
+- **Stack:** training — HF `Trainer` + FSDP2 (`fsdp_version=2`), faults via off-by-default flags A/B'd against a clean baseline; serving — vLLM 0.14 (V1 engine).
 - **Observability:** wandb (experiment + `fault/active` markers + A/B overlays) · DCGM→Prometheus→Grafana (system + vLLM serving) · profiler traces (deep "why").
-
-## Credibility ledger
-| ID | Issue | Area | Organic / Induced | Root cause | Lesson |
-|----|-------|------|-------------------|-----------|--------|
-| | | | | | |
-
-## Headline numbers
-*(fill in as they land — these become the blog's lead)*
-- MFU after tuning: **<X>%** (from <baseline>%)
-- Scaling efficiency 1→8 GPUs: **<X>%**
-- Inference throughput knee: **<C>** concurrent requests
-- FSDP2 vs ZeRO-3 peak memory: **<…>**
 
 ---
 
@@ -86,7 +74,7 @@
 - What I set up: Run Scaling Tests for num_processes 1/2/4/8 on A100 (80GB, SXM4) GPUs with profiler
 - Experiment results: check more details in [scaling_comm_results](./scaling_comm_results.md) and [memory_throughput_results](./memory_throughput_results.md)
 - What does not worked:
-  1. Found ~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003_gpu_idle.md)
+  1. Found \~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003_gpu_idle.md)
   2. comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait. Check more details in [incident_0004](incidents/incident_0004_comm_metric.md)
 
 ### Session 4 — 2026-06-24 - Phase 2 Fault Injection Experiments

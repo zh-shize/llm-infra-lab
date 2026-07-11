@@ -70,7 +70,7 @@ Corollaries:
 - Logs: loss/grad_norm → NaN from step 51 (persistent to 100); `[fault] injecting nan_loss at step N` (fires every step from 50, the sustained-injection signature). -> `docs/incidents/evidences/0005_nan_loss_logs.log`
 - Plot(s):
   - `fault/active` flip aligned with the loss NaN at step 51 -> `docs/plots/0005_nan_loss/nan_loss_fault_active.png`
-  - GPU power-draw drop ≈400W→≈250W at step 51 → `docs/plots/nan_loss_power_drop.png`.
+  - GPU power-draw drop ≈400W→≈250W at step 51 → `docs/plots/0005_nan_loss/nan_loss_power_drop.png`.
   - `train/loss` turns to NaN at step 51 -> `docs/plots/0005_nan_loss/nan_loss_train_loss.png`
   - `train/grad_norm` turns to NaN at step 51 -> `docs/plots/0005_nan_loss/nan_loss_grad_norm.png`
 - Related config / commit: `InjectingTrainer.compute_loss` (`nan_loss` body); `logging_nan_inf_filter=False`; `max_grad_norm: 1.0`.

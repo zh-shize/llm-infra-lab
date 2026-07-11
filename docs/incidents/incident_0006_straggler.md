@@ -61,7 +61,7 @@ Two corollaries:
 - Logs: `[fault] rank 1 stalling 3.0s at step N` (every step from 50); cumulative-timestamp per-step deltas showing the instant 5→8s jump vs the tqdm EMA ramp. -> `docs/incidents/evidences/0006_straggler_logs.log`
 - Plot(s):
   - `fault/active` flip aligned with the straggler at step 51 -> `docs/plots/0006_straggler/straggler_fault_active.png`
-  - GPU Utilization (%) showing rank-1 drops to 0 during sleeps -> `docs/plots/0006_straggler/straggler_rank_1_GPU_util.png`
+  - GPU Utilization (%) showing rank-1 drops to 0 during sleeps -> `docs/plots/0006_straggler/straggler_rank_1_GPU_util_drop.png`
   - GPU Power (W) showing all-8 drops in the same windows (collective blocking) → `docs/plots/0006_straggler/straggler_power_util.png`.
 - Related config / commit: `FaultInjectionCallback.on_step_begin` (`straggler` body, rank-gated `time.sleep`); `run_metrics.py` (the throughput/MFU table).
 - Related incidents: 0004 (organic host-stall desync inflating exposed all-gather — this is the induced version); 0005 (nan_loss — the other survivable fault, marker fires & run continues); 0007/0008 (the fatal faults, for the survivable-vs-fatal contrast).
