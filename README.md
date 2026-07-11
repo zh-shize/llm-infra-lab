@@ -6,7 +6,7 @@ root-causes the gap, and quantifies the fix.**
 
 Two co-equal tracks: **training reliability & performance** and **serving performance**.
 
-**16 incident write-ups · 3 Campaign write-ups · 158 tests · 8×A100 (40/80 GB, SXM4) · FSDP2 + vLLM 0.14 (V1) · SmolLM3-3B · $382 total compute**
+**16 incident write-ups · 3 Campaign write-ups · 181 tests · 8×A100 (40/80 GB, SXM4) · FSDP2 + vLLM 0.14 (V1) · SmolLM3-3B · $382 total compute**
 
 > **Recurring finding — the thesis of this repo:** *the prominent cost is rarely the binding one.*
 > The big number in a trace, the flashy resource, the obvious knob — rarely the thing that actually
@@ -162,7 +162,7 @@ on FineWeb-Edu. Run ledger + per-run cost: [`experiments/experiment_log.md`](exp
 - `0007` — killing a rank mid-step: the cascade, the monitoring blind spot, and a verified DCP resume
 - `0008` — a corrupted batch, a device-side assert, and an async traceback that lies
 
-**Tooling** (reusable and tested — **38 tests**)
+**Tooling** (reusable and tested — **42 tests**)
 - **`train.py`** — Trainer + FSDP2 continued-pretraining, with the fault-injection harness
   (`nan_loss` / `corrupt_batch` / `straggler` / `corrupt_ckpt` / `kill_rank`, each a flag, default off).
 - **`verify_fsdp2.py`** — a minimal raw `fully_shard` loop (no Trainer, no injection) for differential
@@ -170,6 +170,10 @@ on FineWeb-Edu. Run ledger + per-run cost: [`experiments/experiment_log.md`](exp
 - **`pretokenize.py`** — offline FineWeb-Edu packing into fixed 2048-token blocks (the `0003` fix).
 - **`evaluation/analyze_traces.py`** — overlap decomposition (compute / exposed-comm / idle),
   GPU-kernel-only `comm%` with calibration, per-call collective stats — the `0003`/`0004` apparatus.
+- **`evaluation/check_single_trace.py`** — single-trace debugging companion: dumps one trace's raw
+  per-kernel breakdown to re-derive `comm%` by hand and confirm `analyze_traces.py` isn't mis-bucketing (`0004`).
+- **`evaluation/dump_decomposition.py`** — serializes the `analyze_traces.py` decomposition to a committed
+  CSV evidence file (small, diffable) instead of the multi-GB trace JSONs; reuses `analyze()` so it can't drift.
 - **`evaluation/run_metrics.py`** — tokens/s, MFU, step-time breakdown from run logs.
 
 W&B project (training curves + fault markers): [wandb.ai/zh-shize-engineer/llm-infra-lab](https://wandb.ai/zh-shize-engineer/llm-infra-lab)
@@ -199,7 +203,7 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 **Tier-2: multi-GPU**
 - `0016` — tensor-parallel degree sweep: replicate past 2, the `num_kv_heads` wall at 8
 
-**Tooling** (reusable and tested — **120 tests**)
+**Tooling** (reusable and tested — **139 tests**)
 - **`predict_kv_cache.py`** — first-principles predictor: GQA-correct KV sizing, the memory cliff,
   roofline step-time, prefix-caching TTFT, and the tensor-parallel sweep (per-GPU memory + a
   measured-comm term with KV-head-replication modeling).
@@ -209,6 +213,10 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
   per-class metrics, and streaming ITL/TTFT capture.
 - **`scrape_metrics.py`** — `/metrics` time-series scraper for the cliff/preemption signal.
 - **`evaluation/allreduce_bench.py`** — CUDA-event-timed NVLink all-reduce microbench (median-of-trials).
+- **`evaluation/analyze_burst.py`** — burst-recovery analysis (`0011`): baseline/peak TTFT and recovery
+  time by two independent methods (last-elevated vs median-window) against an explicit recovered-band threshold.
+- **`evaluation/analyze_interference.py`** — prefill/decode interference analysis (`0012`): victim ITL
+  distribution, rate-sufficiency check, and time-resolved near-vs-far attribution to an aggressor's sends.
 
 ---
 
@@ -219,7 +227,7 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 git clone https://github.com/zh-shize/llm-infra-lab && cd llm-infra-lab
 python -m venv .venv && source .venv/bin/activate   # isolate from system / --user packages
 pip install -r requirements.txt      # base lock: predictor, loadgen, trace analysis, tests (CPU-only)
-pytest                               # 158 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
+pytest                               # 181 tests — predictor, loadgen, trace analysis (CPU-only, no GPU)
 
 # 1. Training
 # 1.1 Setup its OWN venv (transformers 5.x; incompatible with the serving stack in step 3):
