@@ -45,7 +45,7 @@
 
 2. Permission issue for docker setup
   ```
-  (.venv) ubuntu@129-146-61-190:~/llm-infra-lab$ cd infra/observability && docker compose up -d && cd ../..
+  (.venv) ubuntu@node:~/llm-infra-lab$ cd infra/observability && docker compose up -d && cd ../..
   unable to get image 'grafana/grafana:latest': permission denied while trying to connect to the docker API at unix:///var/run/docker.sock
   ```
   * The user can't talk to the Docker daemon socket.

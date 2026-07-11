@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "llm-infra-lab"
+version = "0.1.0"
+description = "A measurement-driven study of LLM training (FSDP2) and serving (vLLM) systems on 8xA100: predict the bound, control the confound, report the negative."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Shize Zhang", email = "zh.shize.engineer@gmail.com" }]
+keywords = [
+  "llm", "vllm", "fsdp2", "distributed-training", "inference",
+  "performance", "roofline", "gpu", "kv-cache",
+]
+
+# Abstract dependencies (floors matching the locked toolchain).
+# requirements*.txt are the authoritative, fully-pinned reproduction locks.
+# NOTE: `train` and `serve` are mutually exclusive — vLLM 0.14 pins transformers<5 while the
+# training stack runs transformers 5.x. Install ONE extra per venv, never both.
+dependencies = [
+  "PyYAML>=6.0",
+  "aiohttp>=3.11",
+  "matplotlib>=3.9",
+]
+
+[project.optional-dependencies]
+# training node, own venv — transformers 5.x, incompatible with `serve`
+train = [
+  "torch>=2.12.1",
+  "transformers>=5.12.1",
+  "accelerate>=1.14",
+  "datasets>=5.0",
+  "wandb>=0.27",
+  "deepspeed>=0.19",
+  "numpy<2",
+]
+serve = ["vllm>=0.14"]     # serving node, own venv — vLLM pins transformers<5 and its own torch
+dev   = ["pytest>=9.0"]
+
+[project.urls]
+Repository = "https://github.com/zh-shize/llm-infra-lab"
+
+[tool.setuptools.packages.find]
+include = ["training*", "inference*"]
+namespaces = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

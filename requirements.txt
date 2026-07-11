@@ -1,0 +1,17 @@
+# ---------------------------------------------------------------------------
+# llm-infra-lab — base reproduction lock (CPU-only).
+#
+# Installs the KV-cache predictor, load generator, trace analysis, plotting, and
+# the full 158-test suite. Runs anywhere — no GPU required:
+#     pip install -r requirements.txt && pytest
+#
+# The two GPU stacks live in SEPARATE files because they cannot coexist in one
+# environment: vLLM 0.14 pins transformers<5, while the training stack runs
+# transformers 5.x. Install exactly ONE per venv on the CUDA node:
+#     training -> requirements-train.txt
+#     serving  -> requirements-serve.txt
+# ---------------------------------------------------------------------------
+aiohttp==3.14.1
+matplotlib==3.11.0
+PyYAML==6.0.3
+pytest==9.1.1

@@ -150,7 +150,7 @@ activemq-data/
 # Environments
 .env
 .envrc
-.venv
+.venv*
 env/
 venv/
 ENV/
@@ -216,3 +216,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# --- llm-infra-lab run artifacts (kept local; results live in docs/ & experiments/) ---
+# Tokenized dataset (large; FineWeb-Edu — regenerate with training/pretokenize.py)
+data/
+# Raw run outputs from the GPU node (logs, checkpoints, serve logs, traces)
+out/
+serve_logs/
+vllm_traces/
+checkpoint-*/

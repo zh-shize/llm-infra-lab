@@ -1,5 +1,6 @@
 # System observability stack: dcgm-exporter (GPU metrics) -> Prometheus -> Grafana.
 # Bring up on a burst node with:  docker compose up -d
+#   (prefix with sudo if your user isn't in the docker group)
 # Requires the NVIDIA Container Toolkit (so dcgm-exporter can see the GPUs).
 #
 # --- WHY THIS EXISTS ALONGSIDE inference/scrape_metrics.py ---
