@@ -74,7 +74,7 @@
 - What I set up: Run Scaling Tests for num_processes 1/2/4/8 on A100 (80GB, SXM4) GPUs with profiler
 - Experiment results: check more details in [scaling_comm_results](./scaling_comm_results.md) and [memory_throughput_results](./memory_throughput_results.md)
 - What does not worked:
-  1. Found ~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003_gpu_idle.md)
+  1. Found \~15% per-step GPU idle, and fixed it. Check more details in [incident_0003](incidents/incident_0003_gpu_idle.md)
   2. comm% "volume" is an untrustworthy metric: it conflates transfer with idle peer-wait. Check more details in [incident_0004](incidents/incident_0004_comm_metric.md)
 
 ### Session 4 — 2026-06-24 - Phase 2 Fault Injection Experiments
