@@ -191,7 +191,7 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 - [`vllm_serving_optimization_campaign_results.md`](docs/vllm_serving_optimization_campaign_results.md) — four interventions over `0013`–`0015` (fp8, prefix caching, priority), and why the flashy knob lost while the boring one won ~3×
 
 **Single-GPU characterization** — the baseline everything is measured against
-- `0009` — KV-cache cliff & the roofline model (the GQA trap; cliff predicted within 1–3%)
+- `0009` — KV-cache cliff & the roofline model (the GQA trap; cliff predicted within ~10%, a conservative floor)
 - `0010` — block size & paged-KV fragmentation (an honest negative: the knob barely moves)
 - `0011` — sustained throughput (μ), stability, and the coordinated-omission validity gate
 - `0012` — prefill/decode interference and the `max_num_batched_tokens` → SLA frontier
@@ -202,7 +202,7 @@ Run ledger + per-run cost: [`experiments/experiment_log.md`](experiments/experim
 - `0015` — priority scheduling: protecting the short class, and pricing it
 
 **Tier-2: multi-GPU**
-- `0016` — tensor-parallel degree sweep: replicate past 2, the `num_kv_heads` wall at 8
+- `0016` — tensor-parallel degree sweep: replicate past 2, the `num_kv_heads` wall at 8 (cliff predicted within 1–3% at every degree)
 
 **Tooling** (reusable and tested — **139 tests**)
 - **`predict_kv_cache.py`** — first-principles predictor: GQA-correct KV sizing, the memory cliff,
